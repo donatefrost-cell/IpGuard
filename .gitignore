@@ -1,0 +1,18 @@
+# Build outputs
+bin/
+obj/
+app/
+publish/
+staging/
+release-build/
+
+# IDE and user files
+.vs/
+*.user
+*.suo
+*.log
+*.zip
+
+# OS files
+.DS_Store
+Thumbs.db

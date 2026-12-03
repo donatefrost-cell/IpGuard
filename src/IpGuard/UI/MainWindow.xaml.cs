@@ -1,0 +1,1988 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Net;
+using System.Windows;
+using System.Windows.Media;
+using IpGuard.Models;
+using IpGuard.Resources;
+using IpGuard.Services;
+
+namespace IpGuard.UI;
+
+public partial class MainWindow : Window
+{
+    public sealed class GuardedAppRow
+    {
+        public required string Id { get; init; }
+        public required string DisplayName { get; init; }
+        public required string KindLabel { get; init; }
+        public required string PathLine { get; init; }
+        public required bool Enabled { get; init; }
+        public required string StatusText { get; init; }
+        public required System.Windows.Media.Brush StatusBg { get; init; }
+        public required System.Windows.Media.Brush StatusFg { get; init; }
+        public ImageSource? IconSource { get; init; }
+    }
+
+    public sealed class VpnClientRow
+    {
+        public required string Id { get; init; }
+        public required string DisplayName { get; init; }
+        public required string Subtitle { get; init; }
+        public required bool Enabled { get; init; }
+        public required string StatusText { get; init; }
+        public required System.Windows.Media.Brush StatusBg { get; init; }
+        public required System.Windows.Media.Brush StatusFg { get; init; }
+        public ImageSource? IconSource { get; init; }
+    }
+
+    public sealed class BrowserChoiceItem
+    {
+        public required string DisplayName { get; init; }
+        public required string ExePath { get; init; }
+        public override string ToString() => DisplayName;
+    }
+
+    public sealed class VpnDelayChoiceItem
+    {
+        public required int Seconds { get; init; }
+        public required string Label { get; init; }
+        public override string ToString() => Label;
+    }
+
+    public sealed class FolderDomainRow
+    {
+        public required string FolderId { get; init; }
+        public required string Domain { get; init; }
+        public required string SubdomainLabel { get; init; }
+        public required string StatusText { get; init; }
+        public required System.Windows.Media.Brush StatusBg { get; init; }
+        public required System.Windows.Media.Brush StatusFg { get; init; }
+    }
+
+    public sealed class SiteFolderRow
+    {
+        public required string Id { get; init; }
+        public required string Name { get; init; }
+        public required bool Enabled { get; init; }
+        public required string ChevronText { get; init; }
+        public required string DomainCountLabel { get; init; }
+        public required System.Windows.Media.Brush FolderIconBrush { get; init; }
+        public required string StatusText { get; init; }
+        public required System.Windows.Media.Brush StatusBg { get; init; }
+        public required System.Windows.Media.Brush StatusFg { get; init; }
+        public required Visibility ExpandedVisibility { get; init; }
+        public required IReadOnlyList<FolderDomainRow> DomainRows { get; init; }
+    }
+
+    public sealed class SitePackRow
+    {
+        public required string Id { get; init; }
+        public required string ButtonText { get; init; }
+        public required string TooltipText { get; init; }
+        public required System.Windows.Media.Brush BgBrush { get; init; }
+        public required System.Windows.Media.Brush BorderBrush { get; init; }
+        public required System.Windows.Media.Brush FgBrush { get; init; }
+    }
+
+    public sealed class LogRow
+    {
+        public required string TimeText { get; init; }
+        public required string Message { get; init; }
+        public required System.Windows.Media.Brush MessageBrush { get; init; }
+    }
+
+    private readonly GuardDaemon _daemon;
+    private readonly IfeoManager _ifeoManager;
+    private readonly IFirewallManager _firewallManager;
+    private readonly Action _exitApplication;
+    private readonly System.Windows.Threading.DispatcherTimer _refreshDebounceTimer;
+
+    private DateTime _settingsUnlockedUntilUtc = DateTime.MinValue;
+    private bool _allowRealClose;
+    private bool _trayHintShown;
+    private bool _updatingBrowserCombo;
+    private bool _updatingVpnDelayCombo;
+    private bool _refreshPending;
+    private List<BrowserChoiceItem>? _cachedBrowsers;
+    private ShieldVisualState? _lastWindowIconState;
+    private readonly HashSet<string> _expandedFolderIds = new(StringComparer.OrdinalIgnoreCase);
+
+    private static SolidColorBrush FreezeBrush(byte r, byte g, byte b)
+    {
+        SolidColorBrush brush = new(System.Windows.Media.Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
+
+    private static readonly SolidColorBrush BrushGreenBg = FreezeBrush(13, 38, 30);
+    private static readonly SolidColorBrush BrushGreenBorder = FreezeBrush(25, 74, 59);
+    private static readonly SolidColorBrush BrushGreenDot = FreezeBrush(52, 211, 153);
+    private static readonly SolidColorBrush BrushGreenIcon = FreezeBrush(16, 185, 129);
+    private static readonly SolidColorBrush BrushGreenText = FreezeBrush(110, 231, 183);
+
+    private static readonly SolidColorBrush BrushSlateBg = FreezeBrush(28, 35, 50);
+    private static readonly SolidColorBrush BrushSlateBorder = FreezeBrush(42, 51, 71);
+    private static readonly SolidColorBrush BrushSlateDot = FreezeBrush(148, 163, 184);
+    private static readonly SolidColorBrush BrushSlateText = FreezeBrush(203, 213, 225);
+    private static readonly SolidColorBrush BrushMutedText = FreezeBrush(139, 149, 167);
+
+    private static readonly SolidColorBrush BrushBlueBoxBg = FreezeBrush(18, 27, 45);
+    private static readonly SolidColorBrush BrushBlueBoxBorder = FreezeBrush(36, 53, 84);
+    private static readonly SolidColorBrush BrushBlueIcon = FreezeBrush(96, 165, 250);
+    private static readonly SolidColorBrush BrushBluePillBg = FreezeBrush(21, 39, 68);
+    private static readonly SolidColorBrush BrushBluePillBorder = FreezeBrush(36, 62, 102);
+    private static readonly SolidColorBrush BrushBluePillText = FreezeBrush(147, 197, 253);
+
+    private static readonly SolidColorBrush BrushAmberBg = FreezeBrush(54, 34, 14);
+    private static readonly SolidColorBrush BrushAmberBorder = FreezeBrush(102, 62, 21);
+    private static readonly SolidColorBrush BrushAmberDot = FreezeBrush(245, 158, 11);
+    private static readonly SolidColorBrush BrushAmberText = FreezeBrush(253, 230, 138);
+    private static readonly SolidColorBrush BrushAmberIp = FreezeBrush(251, 191, 36);
+
+    private static readonly SolidColorBrush BrushRedBg = FreezeBrush(56, 21, 27);
+    private static readonly SolidColorBrush BrushRedBorder = FreezeBrush(105, 34, 45);
+    private static readonly SolidColorBrush BrushRedDot = FreezeBrush(239, 68, 68);
+    private static readonly SolidColorBrush BrushRedIp = FreezeBrush(248, 113, 113);
+    private static readonly SolidColorBrush BrushRedText = FreezeBrush(254, 202, 202);
+    private static readonly SolidColorBrush BrushRedLogText = FreezeBrush(252, 165, 165);
+
+    private static readonly SolidColorBrush BrushDarkAuditBg = FreezeBrush(14, 17, 26);
+    private static readonly SolidColorBrush BrushDarkAuditBorder = FreezeBrush(28, 34, 48);
+    private static readonly SolidColorBrush BrushPackIdleBg = FreezeBrush(20, 26, 40);
+    private static readonly SolidColorBrush BrushPackIdleBorder = FreezeBrush(36, 46, 68);
+    private static readonly SolidColorBrush BrushPurpleIcon = FreezeBrush(167, 139, 250);
+
+    private static readonly VpnDelayChoiceItem[] VpnDelayChoices =
+    [
+        new() { Seconds = 0, Label = "0 сек" },
+        new() { Seconds = 2, Label = "2 сек" },
+        new() { Seconds = 3, Label = "3 сек" },
+        new() { Seconds = 4, Label = "4 сек" },
+        new() { Seconds = 5, Label = "5 сек" },
+        new() { Seconds = 7, Label = "7 сек" },
+        new() { Seconds = 10, Label = "10 сек" }
+    ];
+
+    public MainWindow(GuardDaemon daemon, IfeoManager ifeoManager, IFirewallManager firewallManager, Action exitApplication)
+    {
+        InitializeComponent();
+        WindowChromeHelper.EnableDarkTitleBar(this);
+
+        _daemon = daemon;
+        _ifeoManager = ifeoManager;
+        _firewallManager = firewallManager;
+        _exitApplication = exitApplication;
+
+        Icon = AppIconGenerator.CreateWindowIcon(ShieldVisualState.Inactive);
+        _lastWindowIconState = ShieldVisualState.Inactive;
+
+        _refreshDebounceTimer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(250)
+        };
+        _refreshDebounceTimer.Tick += (_, _) =>
+        {
+            _refreshDebounceTimer.Stop();
+            if (IsVisible && WindowState != WindowState.Minimized)
+            {
+                RefreshAll();
+            }
+            else
+            {
+                _refreshPending = true;
+            }
+        };
+
+        _daemon.ActivityLogged += _ => Dispatcher.BeginInvoke(ScheduleRefresh);
+        _daemon.IpStatusUpdated += _ => Dispatcher.BeginInvoke(ScheduleRefresh);
+        _daemon.StateChanged += () => Dispatcher.BeginInvoke(ScheduleRefresh);
+
+        Loaded += async (_, _) =>
+        {
+            RefreshAll();
+            string? addDialogShot = Environment.GetEnvironmentVariable("IPGUARD_ADD_DIALOG_SCREENSHOT_PATH");
+            if (!string.IsNullOrWhiteSpace(addDialogShot))
+            {
+                AddAppDialog dlg = new(_daemon.ConfigSnapshot.GuardedApps) { Owner = this };
+                dlg.ShowDialog();
+            }
+
+            string? screenshotPath = Environment.GetEnvironmentVariable("IPGUARD_SCREENSHOT_PATH");
+            string? tab2ScreenshotPath = Environment.GetEnvironmentVariable("IPGUARD_TAB2_SCREENSHOT_PATH");
+            string? tab3ScreenshotPath = Environment.GetEnvironmentVariable("IPGUARD_TAB3_SCREENSHOT_PATH");
+            if (!string.IsNullOrWhiteSpace(screenshotPath) ||
+                !string.IsNullOrWhiteSpace(tab2ScreenshotPath) ||
+                !string.IsNullOrWhiteSpace(tab3ScreenshotPath))
+            {
+                await Task.Delay(2500);
+                if (!string.IsNullOrWhiteSpace(screenshotPath))
+                {
+                    TabProtectionRadio.IsChecked = true;
+                    RefreshAll();
+                    UpdateLayout();
+                    SaveClientScreenshot(screenshotPath);
+                }
+
+                if (!string.IsNullOrWhiteSpace(tab2ScreenshotPath))
+                {
+                    TabVpnIsolationRadio.IsChecked = true;
+                    RefreshAll();
+                    UpdateLayout();
+                    SaveClientScreenshot(tab2ScreenshotPath);
+                }
+
+                if (!string.IsNullOrWhiteSpace(tab3ScreenshotPath))
+                {
+                    TabSitesRadio.IsChecked = true;
+                    RefreshAll();
+                    UpdateLayout();
+                    SaveClientScreenshot(tab3ScreenshotPath);
+                }
+
+                _allowRealClose = true;
+                _exitApplication();
+            }
+            else if (!string.IsNullOrWhiteSpace(addDialogShot))
+            {
+                _allowRealClose = true;
+                _exitApplication();
+            }
+        };
+    }
+
+    private void SaveClientScreenshot(string path)
+    {
+        if (Content is not FrameworkElement root)
+        {
+            return;
+        }
+
+        int width = Math.Max(1, (int)Math.Ceiling(root.ActualWidth));
+        int height = Math.Max(1, (int)Math.Ceiling(root.ActualHeight));
+        System.Windows.Media.Imaging.RenderTargetBitmap rtb = new(width, height, 96, 96, PixelFormats.Pbgra32);
+
+        DrawingVisual dv = new();
+        using (DrawingContext ctx = dv.RenderOpen())
+        {
+            ctx.DrawRectangle(Background, null, new Rect(0, 0, width, height));
+            ctx.DrawRectangle(new VisualBrush(root), null, new Rect(0, 0, width, height));
+        }
+        rtb.Render(dv);
+
+        System.Windows.Media.Imaging.PngBitmapEncoder encoder = new();
+        encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(rtb));
+        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+        using FileStream fs = File.Create(path);
+        encoder.Save(fs);
+    }
+
+    public void ShowAndActivate()
+    {
+        _cachedBrowsers = null;
+        if (!IsVisible)
+        {
+            Show();
+        }
+
+        if (WindowState == WindowState.Minimized)
+        {
+            WindowState = WindowState.Normal;
+        }
+
+        Activate();
+        Topmost = true;
+        Topmost = false;
+        Focus();
+        RefreshAll();
+    }
+
+    protected override void OnStateChanged(EventArgs e)
+    {
+        base.OnStateChanged(e);
+        if (WindowState != WindowState.Minimized && IsVisible && _refreshPending)
+        {
+            RefreshAll();
+        }
+    }
+
+    private void ScheduleRefresh()
+    {
+        if (!IsVisible || WindowState == WindowState.Minimized)
+        {
+            _refreshPending = true;
+            return;
+        }
+
+        if (!_refreshDebounceTimer.IsEnabled)
+        {
+            _refreshDebounceTimer.Start();
+        }
+    }
+
+    public void PrepareForRealExit()
+    {
+        _allowRealClose = true;
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (!_allowRealClose)
+        {
+            e.Cancel = true;
+            Hide();
+            if (!_trayHintShown)
+            {
+                _trayHintShown = true;
+                (System.Windows.Application.Current as App)?.ShowTrayHint(
+                    "IpGuard продолжает работать в фоне",
+                    "Окно свернуто в системный трей. Защита остаётся активной.");
+            }
+            return;
+        }
+
+        base.OnClosing(e);
+    }
+
+    private void RefreshAll()
+    {
+        _refreshPending = false;
+        _refreshDebounceTimer.Stop();
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        bool isAdmin = ElevationHelper.IsAdministrator();
+
+        AdminElevateButton.Visibility = isAdmin ? Visibility.Collapsed : Visibility.Visible;
+        FirstRunBanner.Visibility = !cfg.HasPin ? Visibility.Visible : Visibility.Collapsed;
+
+        // Settings lock status
+        bool unlocked = !cfg.HasPin || DateTime.UtcNow < _settingsUnlockedUntilUtc;
+        SettingsLockButton.Visibility = cfg.HasPin ? Visibility.Visible : Visibility.Collapsed;
+        SettingsLockText.Text = unlocked
+            ? "Настройки разблокированы"
+            : "Настройки под кодом";
+        SettingsLockIcon.Fill = unlocked ? BrushGreenIcon : BrushSlateDot;
+
+        // Protection badge, header shield & toggle button
+        if (cfg.ProtectionEnabled)
+        {
+            ProtectionBadge.Background = BrushGreenBg;
+            ProtectionBadge.BorderBrush = BrushGreenBorder;
+            ProtectionDot.Fill = BrushGreenDot;
+            ProtectionBadgeText.Text = "Защита активна";
+            ProtectionBadgeText.Foreground = BrushGreenText;
+
+            HeaderShieldBox.Background = BrushGreenBg;
+            HeaderShieldBox.BorderBrush = BrushGreenBorder;
+            HeaderShieldIcon.Fill = BrushGreenIcon;
+
+            ToggleProtectionButton.Content = "Выключить защиту (по коду)";
+            ToggleProtectionButton.Style = (Style)FindResource("DangerButton");
+        }
+        else
+        {
+            ProtectionBadge.Background = BrushSlateBg;
+            ProtectionBadge.BorderBrush = BrushSlateBorder;
+            ProtectionDot.Fill = BrushSlateDot;
+            ProtectionBadgeText.Text = "Защита выключена";
+            ProtectionBadgeText.Foreground = BrushSlateText;
+
+            HeaderShieldBox.Background = BrushBlueBoxBg;
+            HeaderShieldBox.BorderBrush = BrushBlueBoxBorder;
+            HeaderShieldIcon.Fill = BrushBlueIcon;
+
+            ToggleProtectionButton.Content = "Включить защиту";
+            ToggleProtectionButton.Style = (Style)FindResource("PrimaryButton");
+        }
+
+        // IP status
+        IpCheckResult? ip = _daemon.LastIpCheck;
+        bool ipMatches = ip is { Success: true } && _daemon.IsIpAllowed(ip.DetectedIp);
+
+        if (ip is null)
+        {
+            CurrentIpValueText.Text = "Проверяю...";
+            CurrentIpValueText.Foreground = BrushMutedText;
+            IpMatchBadge.Background = BrushSlateBg;
+            IpMatchBadge.BorderBrush = BrushSlateBorder;
+            IpMatchDot.Fill = BrushSlateDot;
+            IpMatchBadgeText.Text = "Ожидание";
+            IpMatchBadgeText.Foreground = BrushSlateText;
+        }
+        else if (!ip.Success)
+        {
+            CurrentIpValueText.Text = "Нет сети / Kill Switch";
+            CurrentIpValueText.Foreground = BrushAmberIp;
+            IpMatchBadge.Background = BrushAmberBg;
+            IpMatchBadge.BorderBrush = BrushAmberBorder;
+            IpMatchDot.Fill = BrushAmberDot;
+            IpMatchBadgeText.Text = "Сеть закрыта";
+            IpMatchBadgeText.Foreground = BrushAmberText;
+        }
+        else if (ipMatches)
+        {
+            CurrentIpValueText.Text = ip.DetectedIp!;
+            CurrentIpValueText.Foreground = BrushGreenDot;
+            IpMatchBadge.Background = BrushGreenBg;
+            IpMatchBadge.BorderBrush = BrushGreenBorder;
+            IpMatchDot.Fill = BrushGreenIcon;
+            IpMatchBadgeText.Text = "Нужный VPS";
+            IpMatchBadgeText.Foreground = BrushGreenText;
+        }
+        else
+        {
+            CurrentIpValueText.Text = ip.DetectedIp!;
+            CurrentIpValueText.Foreground = BrushRedIp;
+            IpMatchBadge.Background = BrushRedBg;
+            IpMatchBadge.BorderBrush = BrushRedBorder;
+            IpMatchDot.Fill = BrushRedDot;
+            IpMatchBadgeText.Text = "Чужой IP";
+            IpMatchBadgeText.Foreground = BrushRedText;
+        }
+
+        if (!AllowedIpsBox.IsKeyboardFocusWithin)
+        {
+            AllowedIpsBox.Text = string.Join(", ", cfg.AllowedIps);
+        }
+
+        BlockBackgroundTrafficCheck.IsChecked = cfg.BlockBackgroundTraffic;
+        CloseOnTrayHideCheck.IsChecked = cfg.CloseProcessOnTrayHide;
+        BlockAutostartCheck.IsChecked = cfg.BlockGuardedAutostart;
+        IsolateAppsCheck.IsChecked = cfg.IsolateGuardedApps;
+        VpnGuardCheck.IsChecked = cfg.VpnGuardEnabled;
+        RequirePinForVpnActionCheck.IsChecked = cfg.RequirePinForVpnAction;
+        BlockDnsLeaksCheck.IsChecked = cfg.BlockDnsLeaks;
+        MaskAppGeoCheck.IsChecked = cfg.MaskAppGeoAndWebRtc;
+        ForceEnglishBrowserUiCheck.IsChecked = cfg.ForceEnglishBrowserUi;
+        KillOnIpMismatchCheck.IsChecked = cfg.KillRunningOnIpMismatch;
+        AutoStartCheck.IsChecked = cfg.StartWithWindows;
+
+        TabAppsCountText.Text = cfg.GuardedApps.Count(a => a.Enabled).ToString();
+        TabVpnCountText.Text = cfg.VpnClients.Count(v => v.Enabled).ToString();
+        TabSitesCountText.Text = cfg.GetEffectiveGuardedDomains().Count.ToString();
+
+        RefreshVpnDelayCombo(cfg);
+        RefreshBrowserComboAndLinkBadge(cfg);
+        RefreshGeoAndLeakAudit(cfg, isAdmin);
+        RefreshSiteGuardSection(cfg);
+
+        // Window icon (only regenerate when state actually changes)
+        ShieldVisualState visual = !cfg.ProtectionEnabled
+            ? ShieldVisualState.Inactive
+            : (ipMatches ? ShieldVisualState.ArmedOk : ShieldVisualState.ArmedMismatch);
+        if (_lastWindowIconState != visual)
+        {
+            Icon = AppIconGenerator.CreateWindowIcon(visual);
+            _lastWindowIconState = visual;
+        }
+
+        // Guarded Apps
+        IReadOnlyDictionary<string, DisarmedSession> sessions = _daemon.ActiveSessions;
+        GuardedAppsList.ItemsSource = cfg.GuardedApps.Select(a =>
+        {
+            string statusText;
+            System.Windows.Media.Brush bg;
+            System.Windows.Media.Brush fg;
+            bool fwBlocked = isAdmin && _firewallManager.IsBlocked(a.Id);
+
+            if (!cfg.ProtectionEnabled || !a.Enabled)
+            {
+                statusText = "Отключено";
+                bg = BrushSlateBg;
+                fg = BrushMutedText;
+            }
+            else if (sessions.TryGetValue(a.Id, out DisarmedSession? session))
+            {
+                if (session.BypassPinOnce)
+                {
+                    statusText = "Открыто по коду";
+                    bg = BrushGreenBg;
+                    fg = BrushGreenText;
+                }
+                else if (session.RequiresRecheck || fwBlocked)
+                {
+                    statusText = fwBlocked ? "В фоне • Сеть закрыта" : "Ждёт проверки IP";
+                    bg = BrushAmberBg;
+                    fg = BrushAmberText;
+                }
+                else
+                {
+                    statusText = "Открыто • IP подтверждён";
+                    bg = BrushGreenBg;
+                    fg = BrushGreenText;
+                }
+            }
+            else if (!isAdmin)
+            {
+                statusText = "Нужны права админа";
+                bg = BrushAmberBg;
+                fg = BrushAmberText;
+            }
+            else if (_ifeoManager.IsArmed(a.ExeName))
+            {
+                statusText = fwBlocked ? "Под замком • Сеть закрыта" : "Под замком";
+                bg = BrushBluePillBg;
+                fg = BrushBluePillText;
+            }
+            else
+            {
+                statusText = "Синхронизация...";
+                bg = BrushAmberBg;
+                fg = BrushAmberText;
+            }
+
+            return new GuardedAppRow
+            {
+                Id = a.Id,
+                DisplayName = a.DisplayName,
+                KindLabel = a.KindLabel,
+                PathLine = string.IsNullOrWhiteSpace(a.ExecutablePath) ? a.ExeName : $"{a.ExeName} • {a.ExecutablePath}",
+                Enabled = a.Enabled,
+                StatusText = statusText,
+                StatusBg = bg,
+                StatusFg = fg,
+                IconSource = AppIconExtractor.GetIcon(a)
+            };
+        }).ToList();
+
+        // VPN Clients
+        VpnClientsList.ItemsSource = cfg.VpnClients.Select(v =>
+        {
+            bool running = IsProcessRunningSafe(v.ExeName);
+            string statusText;
+            System.Windows.Media.Brush bg;
+            System.Windows.Media.Brush fg;
+
+            if (!cfg.ProtectionEnabled || !cfg.VpnGuardEnabled || !v.Enabled)
+            {
+                statusText = "Пауза";
+                bg = BrushSlateBg;
+                fg = BrushMutedText;
+            }
+            else if (running)
+            {
+                statusText = "Щит активен • Запущен";
+                bg = BrushGreenBg;
+                fg = BrushGreenText;
+            }
+            else
+            {
+                statusText = "Ожидает запуска";
+                bg = BrushBluePillBg;
+                fg = BrushBluePillText;
+            }
+
+            return new VpnClientRow
+            {
+                Id = v.Id,
+                DisplayName = v.DisplayName,
+                Subtitle = string.IsNullOrWhiteSpace(v.ExecutablePath) ? v.ExeName : $"{v.ExeName} • {v.ExecutablePath}",
+                Enabled = v.Enabled,
+                StatusText = statusText,
+                StatusBg = bg,
+                StatusFg = fg,
+                IconSource = AppIconExtractor.GetIcon(v)
+            };
+        }).ToList();
+
+        // Logs
+        ActivityLogList.ItemsSource = _daemon.Logs.Select(l => new LogRow
+        {
+            TimeText = l.TimeText,
+            Message = l.Message,
+            MessageBrush = l.Level switch
+            {
+                ActivityLevel.Allow => BrushGreenText,
+                ActivityLevel.Block => BrushRedLogText,
+                ActivityLevel.Warn => BrushAmberText,
+                _ => BrushSlateText
+            }
+        }).ToList();
+    }
+
+    private bool EnsureAuthorizedForSensitiveChange(string actionDescription)
+    {
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (!cfg.HasPin)
+        {
+            return true;
+        }
+
+        if (DateTime.UtcNow < _settingsUnlockedUntilUtc)
+        {
+            return true;
+        }
+
+        bool ok = PinDialog.VerifyPin(
+            this,
+            (string pin, out string? error) => _daemon.VerifyPinWithError(pin, out error),
+            "Подтвердите действие кодом",
+            actionDescription);
+
+        if (ok)
+        {
+            _settingsUnlockedUntilUtc = DateTime.UtcNow.AddMinutes(5);
+            RefreshAll();
+        }
+
+        return ok;
+    }
+
+    private async void SetupPinAndEnable_Click(object sender, RoutedEventArgs e)
+    {
+        if (!EnsureAdminOrWarn())
+        {
+            return;
+        }
+
+        string? pin = PinDialog.PromptNewPin(this);
+        if (pin is null)
+        {
+            return;
+        }
+
+        (string hash, string salt) = PinHasher.CreateHash(pin);
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        cfg.PinHash = hash;
+        cfg.PinSalt = salt;
+        cfg.ProtectionEnabled = PromptCaptureCurrentIpIfEmpty(cfg);
+
+        await _daemon.ApplyConfigAsync(cfg);
+        _settingsUnlockedUntilUtc = DateTime.UtcNow.AddMinutes(5);
+        RefreshAll();
+    }
+
+    private bool PromptCaptureCurrentIpIfEmpty(GuardConfig cfg)
+    {
+        if (cfg.AllowedIps.Count > 0)
+        {
+            return true;
+        }
+
+        IpCheckResult? last = _daemon.LastIpCheck;
+        if (last is { Success: true } && !string.IsNullOrWhiteSpace(last.DetectedIp))
+        {
+            string detected = last.DetectedIp.Trim();
+            MessageBoxResult res = System.Windows.MessageBox.Show(
+                this,
+                $"Разрешённый IP-адрес ещё не задан.\n\nЗафиксировать ваш текущий внешний IP ({detected}) как разрешённый адрес VPN/VPS?\n\nЕсли VPN сейчас выключен — нажмите «Нет», включите VPN и нажмите «Текущий» → «Сохранить».",
+                "IpGuard — Первый запуск",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+            if (res == MessageBoxResult.Yes)
+            {
+                cfg.AllowedIps.Add(detected);
+                return true;
+            }
+
+            return false;
+        }
+
+        System.Windows.MessageBox.Show(
+            this,
+            "Сначала укажите разрешённый IP-адрес вашего VPN/VPS (включите VPN и нажмите «Обновить» → «Текущий» → «Сохранить»).",
+            "IpGuard",
+            MessageBoxButton.OK,
+            MessageBoxImage.Warning);
+        return false;
+    }
+
+    private async void ToggleProtection_Click(object sender, RoutedEventArgs e)
+    {
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (!cfg.ProtectionEnabled)
+        {
+            if (!EnsureAdminOrWarn())
+            {
+                return;
+            }
+
+            if (!cfg.HasPin)
+            {
+                string? pin = PinDialog.PromptNewPin(this, "Придумайте код перед включением", "Код защитит IpGuard от случайного отключения.");
+                if (pin is null)
+                {
+                    return;
+                }
+
+                (string hash, string salt) = PinHasher.CreateHash(pin);
+                cfg.PinHash = hash;
+                cfg.PinSalt = salt;
+            }
+
+            if (!PromptCaptureCurrentIpIfEmpty(cfg))
+            {
+                await _daemon.ApplyConfigAsync(cfg);
+                RefreshAll();
+                return;
+            }
+
+            cfg.ProtectionEnabled = true;
+            await _daemon.ApplyConfigAsync(cfg);
+            RefreshAll();
+            return;
+        }
+
+        if (cfg.HasPin)
+        {
+            bool verified = PinDialog.VerifyPin(
+                this,
+                (string pin, out string? error) => _daemon.DisableProtectionWithPin(pin, out error),
+                "Выключение защиты",
+                "Введите ваш секретный код, чтобы полностью снять замок со всех приложений.");
+            if (!verified)
+            {
+                return;
+            }
+        }
+        else
+        {
+            _daemon.DisableProtectionWithPin(string.Empty, out _);
+        }
+
+        RefreshAll();
+    }
+
+    private async void CheckIpNow_Click(object sender, RoutedEventArgs e)
+    {
+        CurrentIpValueText.Text = "Проверяю...";
+        await _daemon.RefreshIpNowAsync();
+        RefreshAll();
+    }
+
+    private void UseCurrentIp_Click(object sender, RoutedEventArgs e)
+    {
+        IpCheckResult? last = _daemon.LastIpCheck;
+        if (last is not { Success: true } || string.IsNullOrWhiteSpace(last.DetectedIp))
+        {
+            System.Windows.MessageBox.Show(this, "Текущий внешний IP ещё не определён. Нажмите «Обновить» при включённом VPN.", "IpGuard", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        AllowedIpsBox.Text = last.DetectedIp;
+    }
+
+    private async void SaveAllowedIps_Click(object sender, RoutedEventArgs e)
+    {
+        List<string> parsed = [];
+        foreach (string raw in AllowedIpsBox.Text.Split([',', ';', ' ', '\n', '\r'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!IPAddress.TryParse(raw.Trim(), out IPAddress? ip))
+            {
+                System.Windows.MessageBox.Show(this, $"Некорректный IP-адрес: {raw}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            string normalized = ip.ToString();
+            if (!parsed.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+            {
+                parsed.Add(normalized);
+            }
+        }
+
+        if (parsed.Count == 0)
+        {
+            System.Windows.MessageBox.Show(this, "Укажите хотя бы один IP-адрес.", "IpGuard", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Изменение списка разрешённых IP при активной защите."))
+        {
+            RefreshAll();
+            return;
+        }
+
+        cfg.AllowedIps = parsed;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void BlockBackgroundTrafficCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = BlockBackgroundTrafficCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Отключение блокировки трафика в фоне и трее."))
+        {
+            BlockBackgroundTrafficCheck.IsChecked = cfg.BlockBackgroundTraffic;
+            return;
+        }
+
+        cfg.BlockBackgroundTraffic = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void CloseOnTrayHideCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = CloseOnTrayHideCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Отключение завершения фонового процесса при закрытии в трей."))
+        {
+            CloseOnTrayHideCheck.IsChecked = cfg.CloseProcessOnTrayHide;
+            return;
+        }
+
+        cfg.CloseProcessOnTrayHide = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void BlockAutostartCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = BlockAutostartCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Разрешение автозагрузки для защищённых приложений."))
+        {
+            BlockAutostartCheck.IsChecked = cfg.BlockGuardedAutostart;
+            return;
+        }
+
+        cfg.BlockGuardedAutostart = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void IsolateAppsCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = IsolateAppsCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Отключение изоляции приложений (геолокация, LAN, IPv6)."))
+        {
+            IsolateAppsCheck.IsChecked = cfg.IsolateGuardedApps;
+            return;
+        }
+
+        cfg.IsolateGuardedApps = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void VpnGuardCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = VpnGuardCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Отключение перехвата клика в VPN-клиенте."))
+        {
+            VpnGuardCheck.IsChecked = cfg.VpnGuardEnabled;
+            return;
+        }
+
+        cfg.VpnGuardEnabled = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void RequirePinForVpnActionCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = RequirePinForVpnActionCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Отключение запроса кода при выключении или смене VPN."))
+        {
+            RequirePinForVpnActionCheck.IsChecked = cfg.RequirePinForVpnAction;
+            return;
+        }
+
+        cfg.RequirePinForVpnAction = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private void RefreshVpnDelayCombo(GuardConfig cfg)
+    {
+        _updatingVpnDelayCombo = true;
+        try
+        {
+            VpnDelayCombo.ItemsSource = VpnDelayChoices;
+            int target = Math.Clamp(cfg.VpnActionDelaySeconds, 0, 15);
+            VpnDelayChoiceItem? selected = VpnDelayChoices.FirstOrDefault(x => x.Seconds == target)
+                ?? VpnDelayChoices.OrderBy(x => Math.Abs(x.Seconds - target)).First();
+            VpnDelayCombo.SelectedItem = selected;
+        }
+        finally
+        {
+            _updatingVpnDelayCombo = false;
+        }
+    }
+
+    private async void VpnDelayCombo_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (_updatingVpnDelayCombo || VpnDelayCombo.SelectedItem is not VpnDelayChoiceItem item)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (cfg.VpnActionDelaySeconds == item.Seconds)
+        {
+            return;
+        }
+
+        if (item.Seconds < cfg.VpnActionDelaySeconds &&
+            cfg.ProtectionEnabled &&
+            !EnsureAuthorizedForSensitiveChange($"Уменьшение паузы перед переключением VPN до {item.Seconds} сек."))
+        {
+            RefreshVpnDelayCombo(cfg);
+            return;
+        }
+
+        cfg.VpnActionDelaySeconds = item.Seconds;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void BlockDnsLeaksCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = BlockDnsLeaksCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Отключение блокировки DNS-утечек Windows."))
+        {
+            BlockDnsLeaksCheck.IsChecked = cfg.BlockDnsLeaks;
+            return;
+        }
+
+        cfg.BlockDnsLeaks = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void MaskAppGeoCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = MaskAppGeoCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Отключение маскировки TZ и WebRTC для приложений."))
+        {
+            MaskAppGeoCheck.IsChecked = cfg.MaskAppGeoAndWebRtc;
+            return;
+        }
+
+        cfg.MaskAppGeoAndWebRtc = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void ForceEnglishBrowserUiCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = ForceEnglishBrowserUiCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+
+        cfg.ForceEnglishBrowserUi = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void PreferredBrowserCombo_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (_updatingBrowserCombo || PreferredBrowserCombo.SelectedItem is not BrowserChoiceItem item)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (string.Equals(cfg.PreferredLinkBrowserPath, item.ExePath, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        cfg.PreferredLinkBrowserPath = item.ExePath;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private void ConfigureLinkHandler_Click(object sender, RoutedEventArgs e)
+    {
+        string exePath = Environment.ProcessPath ?? string.Empty;
+        bool registered = LinkHandlerRegistrar.Register(exePath);
+        if (!registered)
+        {
+            System.Windows.MessageBox.Show(this, "Не удалось зарегистрировать IpGuardURL в реестре пользователя.", "IpGuard", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        LinkHandlerRegistrar.OpenDefaultAppsSettings();
+        System.Windows.MessageBox.Show(
+            this,
+            "IpGuard зарегистрирован как обработчик ссылок (http/https).\n\nВ открывшемся окне «Приложения по умолчанию» выберите IpGuard Safe Link для HTTP/HTTPS — либо просто держите нужные браузеры в списке защиты, и переходы будут проверяться автоматически.",
+            "IpGuard — Проверка ссылок",
+            MessageBoxButton.OK,
+            MessageBoxImage.Information);
+        RefreshAll();
+    }
+
+    private void RefreshBrowserComboAndLinkBadge(GuardConfig cfg)
+    {
+        _updatingBrowserCombo = true;
+        try
+        {
+            List<BrowserChoiceItem> browsers = _cachedBrowsers ??= DiscoverAvailableBrowsers();
+            if (browsers.Count == 0 && !string.IsNullOrWhiteSpace(cfg.PreferredLinkBrowserPath))
+            {
+                browsers.Add(new BrowserChoiceItem
+                {
+                    DisplayName = Path.GetFileNameWithoutExtension(cfg.PreferredLinkBrowserPath),
+                    ExePath = cfg.PreferredLinkBrowserPath
+                });
+            }
+
+            PreferredBrowserCombo.ItemsSource = browsers;
+            BrowserChoiceItem? selected = browsers.FirstOrDefault(b =>
+                string.Equals(b.ExePath, cfg.PreferredLinkBrowserPath, StringComparison.OrdinalIgnoreCase))
+                ?? browsers.FirstOrDefault();
+            PreferredBrowserCombo.SelectedItem = selected;
+
+            bool isDefault = LinkHandlerRegistrar.IsDefaultHttpAndHttpsHandler();
+            if (isDefault)
+            {
+                LinkHandlerBadge.Background = BrushGreenBg;
+                LinkHandlerBadge.BorderBrush = BrushGreenBorder;
+                LinkHandlerBadgeText.Text = "IpGuard по умолчанию";
+                LinkHandlerBadgeText.Foreground = BrushGreenText;
+            }
+            else
+            {
+                LinkHandlerBadge.Background = BrushBluePillBg;
+                LinkHandlerBadge.BorderBrush = BrushBluePillBorder;
+                LinkHandlerBadgeText.Text = "Браузеры под защитой";
+                LinkHandlerBadgeText.Foreground = BrushBluePillText;
+            }
+        }
+        finally
+        {
+            _updatingBrowserCombo = false;
+        }
+    }
+
+    private void RefreshGeoAndLeakAudit(GuardConfig cfg, bool isAdmin)
+    {
+        VpnGeoProfile? geo = _daemon.CurrentVpnGeo;
+        string? cc = geo?.CountryCode ?? cfg.LastVpnCountryCode;
+        string? tz = geo?.IanaTimezone ?? cfg.LastVpnIanaTimezone;
+
+        if (!string.IsNullOrWhiteSpace(cc) && !string.IsNullOrWhiteSpace(tz))
+        {
+            VpnCountryBadgeText.Text = $"{cc} • {tz}";
+            VpnCountryBadge.Background = BrushGreenBg;
+            VpnCountryBadge.BorderBrush = BrushGreenBorder;
+            VpnCountryBadgeText.Foreground = BrushGreenText;
+        }
+        else
+        {
+            VpnCountryBadgeText.Text = "Определение при подключении";
+            VpnCountryBadge.Background = BrushSlateBg;
+            VpnCountryBadge.BorderBrush = BrushSlateBorder;
+            VpnCountryBadgeText.Foreground = BrushSlateText;
+        }
+
+        List<GuardedApp> enabledApps = cfg.GuardedApps.Where(a => a.Enabled).ToList();
+        bool fwIsoOk = cfg.ProtectionEnabled && cfg.IsolateGuardedApps && isAdmin &&
+                       enabledApps.Count > 0 && enabledApps.All(a => _firewallManager.HasActiveIsolationRules(a.Id));
+        bool dnsOk = cfg.ProtectionEnabled && _daemon.IsDnsLeakProtectionActive();
+        bool sensorsOk = cfg.ProtectionEnabled && cfg.IsolateGuardedApps;
+        bool appTzOk = cfg.ProtectionEnabled && cfg.MaskAppGeoAndWebRtc;
+
+        SetAuditPill(AuditFirewallBox, AuditFirewallText, fwIsoOk ? "LAN/IPv6: Закрыто" : "LAN/IPv6: Ожидает", fwIsoOk);
+        SetAuditPill(AuditDnsBox, AuditDnsText, dnsOk ? "DNS SMHNR: Закрыт" : "DNS SMHNR: Выкл", dnsOk);
+        SetAuditPill(AuditConsentBox, AuditConsentText, sensorsOk ? "Сенсоры/Geo: Deny" : "Сенсоры/Geo: Выкл", sensorsOk);
+        SetAuditPill(
+            AuditTimezoneBox,
+            AuditTimezoneText,
+            appTzOk && !string.IsNullOrWhiteSpace(tz)
+                ? $"Пояс: {tz}"
+                : (appTzOk ? "Пояс: В программах" : "Пояс: Выкл"),
+            appTzOk);
+    }
+
+    private static void SetAuditPill(System.Windows.Controls.Border box, System.Windows.Controls.TextBlock text, string label, bool ok)
+    {
+        text.Text = label;
+        if (ok)
+        {
+            box.Background = BrushGreenBg;
+            box.BorderBrush = BrushGreenBorder;
+            text.Foreground = BrushGreenText;
+        }
+        else
+        {
+            box.Background = BrushDarkAuditBg;
+            box.BorderBrush = BrushDarkAuditBorder;
+            text.Foreground = BrushSlateDot;
+        }
+    }
+
+    private static List<BrowserChoiceItem> DiscoverAvailableBrowsers() =>
+        AppCatalog.DiscoverInstalledBrowsers()
+            .Select(b => new BrowserChoiceItem { DisplayName = b.DisplayName, ExePath = b.ExePath })
+            .ToList();
+
+    private void NavTab_Checked(object sender, RoutedEventArgs e)
+    {
+        if (TabProtectionPanel is null || TabVpnIsolationPanel is null || TabSitesPanel is null)
+        {
+            return;
+        }
+
+        TabProtectionPanel.Visibility = TabProtectionRadio.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        TabVpnIsolationPanel.Visibility = TabVpnIsolationRadio.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        TabSitesPanel.Visibility = TabSitesRadio.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void RefreshSiteGuardSection(GuardConfig cfg)
+    {
+        SiteGuardEnabledCheck.IsChecked = cfg.SiteGuardEnabled;
+        ShowSiteCheckBannerCheck.IsChecked = cfg.ShowSiteCheckBanner;
+        SiteGuardProtectionOffBanner.Visibility = cfg.ProtectionEnabled ? Visibility.Collapsed : Visibility.Visible;
+
+        List<SiteFolder> folders = cfg.SiteFolders.Count > 0
+            ? cfg.SiteFolders
+            : (cfg.GuardedDomains.Count > 0 ? ConfigStore.MigrateDomainsToFolders(cfg.GuardedDomains) : []);
+        List<string> effectiveDomains = folders.Count > 0
+            ? folders.Where(f => f.Enabled).SelectMany(f => f.Domains).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+            : cfg.GuardedDomains;
+
+        bool proxyRunning = _daemon.IsSiteGuardActiveNow();
+        int port = _daemon.SiteGuardListenPort;
+        if (!cfg.ProtectionEnabled || !cfg.SiteGuardEnabled)
+        {
+            SiteGuardStatusBadge.Background = BrushSlateBg;
+            SiteGuardStatusBadge.BorderBrush = BrushSlateBorder;
+            SiteGuardStatusText.Text = cfg.SiteGuardEnabled ? "Пауза (защита выкл)" : "Выключено";
+            SiteGuardStatusText.Foreground = BrushAmberText;
+        }
+        else if (effectiveDomains.Count == 0)
+        {
+            SiteGuardStatusBadge.Background = BrushAmberBg;
+            SiteGuardStatusBadge.BorderBrush = BrushAmberBorder;
+            SiteGuardStatusText.Text = "Нет активных доменов";
+            SiteGuardStatusText.Foreground = BrushAmberText;
+        }
+        else
+        {
+            SiteGuardStatusBadge.Background = BrushGreenBg;
+            SiteGuardStatusBadge.BorderBrush = BrushGreenBorder;
+            SiteGuardStatusText.Text = proxyRunning && port > 0
+                ? $"PAC 127.0.0.1:{port} + Hosts-щит"
+                : "PAC + Hosts-щит готов";
+            SiteGuardStatusText.Foreground = BrushGreenText;
+        }
+
+        SitePacksControl.ItemsSource = SiteGuardProxy.BuiltInPacks.Select(pack =>
+        {
+            bool complete = folders.Any(f =>
+                string.Equals(f.BuiltInPackId, pack.Id, StringComparison.OrdinalIgnoreCase) &&
+                pack.Domains.All(d => f.Domains.Contains(d, StringComparer.OrdinalIgnoreCase)));
+            return new SitePackRow
+            {
+                Id = pack.Id,
+                ButtonText = complete
+                    ? $"✓ {pack.Label} ({pack.Domains.Count})"
+                    : $"+ {pack.Label} ({pack.Domains.Count})",
+                TooltipText = string.Join(", ", pack.Domains),
+                BgBrush = complete ? BrushGreenBg : BrushPackIdleBg,
+                BorderBrush = complete ? BrushGreenBorder : BrushPackIdleBorder,
+                FgBrush = complete ? BrushGreenText : BrushSlateText
+            };
+        }).ToList();
+
+        SiteFoldersList.ItemsSource = folders.Select(folder =>
+        {
+            bool expanded = _expandedFolderIds.Contains(folder.Id);
+            bool folderActive = cfg.ProtectionEnabled && cfg.SiteGuardEnabled && folder.Enabled;
+
+            string folderStatus;
+            System.Windows.Media.Brush fBg;
+            System.Windows.Media.Brush fFg;
+            if (!cfg.ProtectionEnabled || !cfg.SiteGuardEnabled)
+            {
+                folderStatus = "Пауза";
+                fBg = BrushSlateBg;
+                fFg = BrushMutedText;
+            }
+            else if (!folder.Enabled)
+            {
+                folderStatus = "Выкл";
+                fBg = BrushSlateBg;
+                fFg = BrushMutedText;
+            }
+            else if (folder.Domains.Count == 0)
+            {
+                folderStatus = "Пусто";
+                fBg = BrushAmberBg;
+                fFg = BrushAmberText;
+            }
+            else
+            {
+                folderStatus = "Проверка IP активна";
+                fBg = BrushGreenBg;
+                fFg = BrushGreenText;
+            }
+
+            List<FolderDomainRow> domainRows = folder.Domains.Select(domain =>
+            {
+                DateTime? bypassUntil = _daemon.GetSiteTempBypassUntilUtc(domain);
+                string dStatus;
+                System.Windows.Media.Brush dBg;
+                System.Windows.Media.Brush dFg;
+
+                if (!folderActive)
+                {
+                    dStatus = folder.Enabled ? "Пауза" : "Папка выкл";
+                    dBg = BrushSlateBg;
+                    dFg = BrushMutedText;
+                }
+                else if (bypassUntil.HasValue)
+                {
+                    int mins = Math.Max(1, (int)Math.Ceiling((bypassUntil.Value - DateTime.UtcNow).TotalMinutes));
+                    dStatus = $"По коду ({mins} мин)";
+                    dBg = BrushAmberBg;
+                    dFg = BrushAmberText;
+                }
+                else
+                {
+                    dStatus = "Активно";
+                    dBg = BrushGreenBg;
+                    dFg = BrushGreenText;
+                }
+
+                return new FolderDomainRow
+                {
+                    FolderId = folder.Id,
+                    Domain = domain,
+                    SubdomainLabel = $"*.{domain}",
+                    StatusText = dStatus,
+                    StatusBg = dBg,
+                    StatusFg = dFg
+                };
+            }).ToList();
+
+            return new SiteFolderRow
+            {
+                Id = folder.Id,
+                Name = folder.Name,
+                Enabled = folder.Enabled,
+                ChevronText = expanded ? "▾" : "▸",
+                DomainCountLabel = $"{folder.Domains.Count} дом.",
+                FolderIconBrush = string.IsNullOrWhiteSpace(folder.BuiltInPackId) ? BrushPurpleIcon : BrushBlueIcon,
+                StatusText = folderStatus,
+                StatusBg = fBg,
+                StatusFg = fFg,
+                ExpandedVisibility = expanded ? Visibility.Visible : Visibility.Collapsed,
+                DomainRows = domainRows
+            };
+        }).ToList();
+    }
+
+    private static void EnsureFoldersInitialized(GuardConfig cfg)
+    {
+        if (cfg.SiteFolders.Count == 0 && cfg.GuardedDomains.Count > 0)
+        {
+            cfg.SiteFolders.AddRange(ConfigStore.MigrateDomainsToFolders(cfg.GuardedDomains));
+            cfg.SyncFlatGuardedDomainsFromFolders();
+        }
+    }
+
+    private async void SiteGuardEnabledCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = SiteGuardEnabledCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Отключение проверки IP для сайтов в браузерах."))
+        {
+            SiteGuardEnabledCheck.IsChecked = cfg.SiteGuardEnabled;
+            return;
+        }
+
+        cfg.SiteGuardEnabled = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void ShowSiteCheckBannerCheck_Click(object sender, RoutedEventArgs e)
+    {
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        cfg.ShowSiteCheckBanner = ShowSiteCheckBannerCheck.IsChecked == true;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private void EnableProtectionQuick_Click(object sender, RoutedEventArgs e)
+    {
+        ToggleProtection_Click(sender, e);
+    }
+
+    private async void TestSiteGuard_Click(object sender, RoutedEventArgs e)
+    {
+        (bool ok, string summary) = await _daemon.RunSiteGuardSelfTestAsync();
+        System.Windows.MessageBox.Show(
+            this,
+            summary,
+            "IpGuard (by frost) — Проверка щита сайтов",
+            MessageBoxButton.OK,
+            ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+    }
+
+    private void NewFolderNameBox_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
+    {
+        NewFolderNamePlaceholder.Visibility = string.IsNullOrEmpty(NewFolderNameBox.Text)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private async void NewFolderNameBox_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == System.Windows.Input.Key.Enter)
+        {
+            e.Handled = true;
+            await CreateSiteFolderFromInputAsync();
+        }
+    }
+
+    private async void CreateSiteFolder_Click(object sender, RoutedEventArgs e)
+    {
+        await CreateSiteFolderFromInputAsync();
+    }
+
+    private async Task CreateSiteFolderFromInputAsync()
+    {
+        string raw = NewFolderNameBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            System.Windows.MessageBox.Show(
+                this,
+                "Введите название новой папки (например: Работа) или сразу домены (например: example.com).",
+                "IpGuard — Папки сайтов",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        EnsureFoldersInitialized(cfg);
+
+        string[] tokens = raw.Split([',', ';', ' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        List<string> parsedDomains = [];
+        bool allLookLikeDomains = tokens.Length > 0 && tokens.All(t => t.Contains('.') && SiteGuardProxy.NormalizeDomain(t) is not null);
+
+        if (allLookLikeDomains)
+        {
+            foreach (string t in tokens)
+            {
+                string? norm = SiteGuardProxy.NormalizeDomain(t);
+                if (norm is not null && !parsedDomains.Contains(norm, StringComparer.OrdinalIgnoreCase))
+                {
+                    parsedDomains.Add(norm);
+                }
+            }
+
+            SiteFolder? customFolder = cfg.SiteFolders.FirstOrDefault(f =>
+                string.IsNullOrWhiteSpace(f.BuiltInPackId) &&
+                string.Equals(f.Name, "Свои сайты", StringComparison.OrdinalIgnoreCase));
+            if (customFolder is null)
+            {
+                customFolder = new SiteFolder { Name = "Свои сайты", Enabled = true };
+                cfg.SiteFolders.Add(customFolder);
+            }
+
+            foreach (string d in parsedDomains)
+            {
+                if (!customFolder.Domains.Contains(d, StringComparer.OrdinalIgnoreCase))
+                {
+                    customFolder.Domains.Add(d);
+                }
+            }
+
+            _expandedFolderIds.Add(customFolder.Id);
+            cfg.SyncFlatGuardedDomainsFromFolders();
+            await _daemon.ApplyConfigAsync(cfg);
+            NewFolderNameBox.Clear();
+            RefreshAll();
+            return;
+        }
+
+        if (cfg.SiteFolders.Any(f => string.Equals(f.Name, raw, StringComparison.OrdinalIgnoreCase)))
+        {
+            SiteFolder existing = cfg.SiteFolders.First(f => string.Equals(f.Name, raw, StringComparison.OrdinalIgnoreCase));
+            _expandedFolderIds.Add(existing.Id);
+            NewFolderNameBox.Clear();
+            RefreshAll();
+            return;
+        }
+
+        SiteFolder created = new()
+        {
+            Name = raw,
+            Enabled = true,
+            Domains = []
+        };
+        cfg.SiteFolders.Add(created);
+        _expandedFolderIds.Add(created.Id);
+        cfg.SyncFlatGuardedDomainsFromFolders();
+        await _daemon.ApplyConfigAsync(cfg);
+        NewFolderNameBox.Clear();
+        RefreshAll();
+    }
+
+    private void ToggleFolderExpand_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string folderId)
+        {
+            return;
+        }
+
+        if (!_expandedFolderIds.Add(folderId))
+        {
+            _expandedFolderIds.Remove(folderId);
+        }
+
+        RefreshAll();
+    }
+
+    private async void SiteFolderToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.CheckBox cb || cb.Tag is not string folderId)
+        {
+            return;
+        }
+
+        bool desired = cb.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        EnsureFoldersInitialized(cfg);
+        SiteFolder? folder = cfg.SiteFolders.FirstOrDefault(f => string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase));
+        if (folder is null)
+        {
+            return;
+        }
+
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange($"Отключение защиты папки сайтов «{folder.Name}»."))
+        {
+            RefreshAll();
+            return;
+        }
+
+        folder.Enabled = desired;
+        cfg.SyncFlatGuardedDomainsFromFolders();
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void RemoveSiteFolder_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string folderId)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        EnsureFoldersInitialized(cfg);
+        SiteFolder? folder = cfg.SiteFolders.FirstOrDefault(f => string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase));
+        if (folder is null)
+        {
+            return;
+        }
+
+        if (cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange($"Удаление папки сайтов «{folder.Name}»."))
+        {
+            return;
+        }
+
+        cfg.SiteFolders.RemoveAll(f => string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase));
+        _expandedFolderIds.Remove(folderId);
+        cfg.SyncFlatGuardedDomainsFromFolders();
+        if (cfg.SiteFolders.Count == 0)
+        {
+            cfg.GuardedDomains.Clear();
+        }
+
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void AddDomainToFolder_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string folderId)
+        {
+            return;
+        }
+
+        System.Windows.Controls.TextBox? inputBox = (btn.Parent as System.Windows.Controls.Grid)?
+            .Children.OfType<System.Windows.Controls.TextBox>().FirstOrDefault();
+        if (inputBox is null)
+        {
+            return;
+        }
+
+        await AddDomainsToSpecificFolderAsync(folderId, inputBox.Text, inputBox);
+    }
+
+    private async void FolderDomainInput_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == System.Windows.Input.Key.Enter &&
+            sender is System.Windows.Controls.TextBox tb &&
+            tb.Tag is string folderId)
+        {
+            e.Handled = true;
+            await AddDomainsToSpecificFolderAsync(folderId, tb.Text, tb);
+        }
+    }
+
+    private async Task AddDomainsToSpecificFolderAsync(string folderId, string rawInput, System.Windows.Controls.TextBox inputBox)
+    {
+        string[] tokens = (rawInput ?? string.Empty).Split([',', ';', ' ', '\t', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        List<string> valid = [];
+        List<string> invalid = [];
+
+        foreach (string raw in tokens)
+        {
+            string? norm = SiteGuardProxy.NormalizeDomain(raw);
+            if (norm is not null)
+            {
+                if (!valid.Contains(norm, StringComparer.OrdinalIgnoreCase))
+                {
+                    valid.Add(norm);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(raw))
+            {
+                invalid.Add(raw.Trim());
+            }
+        }
+
+        if (valid.Count == 0)
+        {
+            System.Windows.MessageBox.Show(
+                this,
+                "Введите корректный домен (например: claude.ai или example.com).",
+                "IpGuard — Сайты",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        EnsureFoldersInitialized(cfg);
+        SiteFolder? folder = cfg.SiteFolders.FirstOrDefault(f => string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase));
+        if (folder is null)
+        {
+            return;
+        }
+
+        foreach (string d in valid)
+        {
+            if (!folder.Domains.Contains(d, StringComparer.OrdinalIgnoreCase))
+            {
+                folder.Domains.Add(d);
+            }
+        }
+
+        _expandedFolderIds.Add(folder.Id);
+        cfg.SyncFlatGuardedDomainsFromFolders();
+        await _daemon.ApplyConfigAsync(cfg);
+
+        if (invalid.Count == 0)
+        {
+            inputBox.Clear();
+        }
+        else
+        {
+            System.Windows.MessageBox.Show(
+                this,
+                $"Пропущены некорректные домены: {string.Join(", ", invalid)}",
+                "IpGuard — Сайты",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+        }
+
+        RefreshAll();
+    }
+
+    private async void RemoveDomainFromFolder_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not FolderDomainRow row)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        EnsureFoldersInitialized(cfg);
+        SiteFolder? folder = cfg.SiteFolders.FirstOrDefault(f => string.Equals(f.Id, row.FolderId, StringComparison.OrdinalIgnoreCase));
+        if (folder is null)
+        {
+            return;
+        }
+
+        if (cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange($"Удаление сайта {row.Domain} из папки «{folder.Name}»."))
+        {
+            return;
+        }
+
+        folder.Domains.RemoveAll(d => string.Equals(d, row.Domain, StringComparison.OrdinalIgnoreCase));
+        cfg.SyncFlatGuardedDomainsFromFolders();
+        if (cfg.GetEffectiveGuardedDomains().Count == 0)
+        {
+            cfg.GuardedDomains.Clear();
+        }
+
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void AddDomainPack_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string packId)
+        {
+            return;
+        }
+
+        SiteDomainPack? pack = SiteGuardProxy.BuiltInPacks.FirstOrDefault(p =>
+            string.Equals(p.Id, packId, StringComparison.OrdinalIgnoreCase));
+        if (pack is null)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        EnsureFoldersInitialized(cfg);
+
+        SiteFolder? folder = cfg.SiteFolders.FirstOrDefault(f =>
+            string.Equals(f.BuiltInPackId, pack.Id, StringComparison.OrdinalIgnoreCase));
+        if (folder is null)
+        {
+            folder = new SiteFolder
+            {
+                Name = pack.Label,
+                BuiltInPackId = pack.Id,
+                Enabled = true,
+                Domains = [.. pack.Domains]
+            };
+            cfg.SiteFolders.Add(folder);
+        }
+        else
+        {
+            folder.Enabled = true;
+            foreach (string d in pack.Domains)
+            {
+                if (!folder.Domains.Contains(d, StringComparer.OrdinalIgnoreCase))
+                {
+                    folder.Domains.Add(d);
+                }
+            }
+        }
+
+        _expandedFolderIds.Add(folder.Id);
+        cfg.SyncFlatGuardedDomainsFromFolders();
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void ClearDomains_Click(object sender, RoutedEventArgs e)
+    {
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (cfg.SiteFolders.Count == 0 && cfg.GuardedDomains.Count == 0)
+        {
+            return;
+        }
+
+        if (cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Очистка всех папок и сайтов из проверки IP."))
+        {
+            return;
+        }
+
+        cfg.SiteFolders.Clear();
+        cfg.GuardedDomains.Clear();
+        _expandedFolderIds.Clear();
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void AddVpnClient_Click(object sender, RoutedEventArgs e)
+    {
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        AddAppDialog dlg = AddAppDialog.ForVpnClients(cfg.VpnClients);
+        dlg.Owner = this;
+        if (dlg.ShowDialog() != true || dlg.SelectedVpnClient is null)
+        {
+            return;
+        }
+
+        cfg.VpnClients.Add(dlg.SelectedVpnClient);
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void VpnClientToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.CheckBox cb || cb.Tag is not string vpnId)
+        {
+            return;
+        }
+
+        bool desired = cb.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        VpnClientApp? target = cfg.VpnClients.FirstOrDefault(v => v.Id == vpnId);
+        if (target is null)
+        {
+            return;
+        }
+
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange($"Отключение VPN-щита для {target.DisplayName}."))
+        {
+            RefreshAll();
+            return;
+        }
+
+        target.Enabled = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void RemoveVpnClient_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string vpnId)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        VpnClientApp? target = cfg.VpnClients.FirstOrDefault(v => v.Id == vpnId);
+        if (target is null)
+        {
+            return;
+        }
+
+        if (cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange($"Удаление VPN-клиента {target.DisplayName}."))
+        {
+            return;
+        }
+
+        cfg.VpnClients.RemoveAll(v => v.Id == vpnId);
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private void EnforceAutostartNow_Click(object sender, RoutedEventArgs e)
+    {
+        AutostartCleanupResult res = _daemon.EnforceAutostartBlockingNow();
+        RefreshAll();
+
+        string msg = res.RemovedCount > 0
+            ? $"Удалено записей автозагрузки: {res.RemovedCount}\n• {string.Join("\n• ", res.RemovedDescriptions)}"
+            : "Активных записей автозагрузки у защищённых программ не найдено.";
+        System.Windows.MessageBox.Show(this, msg, "IpGuard — Автозагрузка", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
+    private static bool IsProcessRunningSafe(string exeName)
+    {
+        if (string.IsNullOrWhiteSpace(exeName))
+        {
+            return false;
+        }
+
+        try
+        {
+            Process[] procs = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(exeName));
+            try
+            {
+                return procs.Length > 0;
+            }
+            finally
+            {
+                foreach (Process p in procs)
+                {
+                    p.Dispose();
+                }
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async void KillOnIpMismatchCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = KillOnIpMismatchCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Отключение закрытия приложений при смене IP."))
+        {
+            KillOnIpMismatchCheck.IsChecked = cfg.KillRunningOnIpMismatch;
+            return;
+        }
+
+        cfg.KillRunningOnIpMismatch = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+    }
+
+    private async void AutoStartCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = AutoStartCheck.IsChecked == true;
+        if (!ElevationHelper.IsAdministrator())
+        {
+            AutoStartCheck.IsChecked = !desired;
+            System.Windows.MessageBox.Show(this, "Для настройки автозапуска без UAC нужны права администратора.", "IpGuard", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        string exePath = Environment.ProcessPath ?? string.Empty;
+        if (!ElevationHelper.SetAutoStartScheduledTask(desired, exePath, out string? error))
+        {
+            AutoStartCheck.IsChecked = !desired;
+            System.Windows.MessageBox.Show(this, $"Не удалось настроить автозапуск: {error}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        cfg.StartWithWindows = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+    }
+
+    private async void ChangePin_Click(object sender, RoutedEventArgs e)
+    {
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (cfg.HasPin && !EnsureAuthorizedForSensitiveChange("Подтвердите текущий код, чтобы задать новый."))
+        {
+            return;
+        }
+
+        string? newPin = PinDialog.PromptNewPin(this, "Новый код доступа", "Введите новый код (минимум 4 символа).");
+        if (newPin is null)
+        {
+            return;
+        }
+
+        (string hash, string salt) = PinHasher.CreateHash(newPin);
+        cfg.PinHash = hash;
+        cfg.PinSalt = salt;
+        await _daemon.ApplyConfigAsync(cfg);
+        _settingsUnlockedUntilUtc = DateTime.UtcNow.AddMinutes(5);
+        RefreshAll();
+    }
+
+    private async void AddApp_Click(object sender, RoutedEventArgs e)
+    {
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        AddAppDialog dlg = new(cfg.GuardedApps) { Owner = this };
+        if (dlg.ShowDialog() != true || dlg.SelectedApp is null)
+        {
+            return;
+        }
+
+        if (cfg.VpnClients.Any(v => string.Equals(v.ExeName, dlg.SelectedApp.ExeName, StringComparison.OrdinalIgnoreCase)))
+        {
+            System.Windows.MessageBox.Show(
+                this,
+                $"{dlg.SelectedApp.DisplayName} уже добавлен как VPN-клиент. Нельзя блокировать сам VPN как обычное приложение.",
+                "IpGuard",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
+
+        cfg.GuardedApps.Add(dlg.SelectedApp);
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void AppToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.CheckBox cb || cb.Tag is not string appId)
+        {
+            return;
+        }
+
+        bool desired = cb.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        GuardedApp? target = cfg.GuardedApps.FirstOrDefault(a => a.Id == appId);
+        if (target is null)
+        {
+            return;
+        }
+
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange($"Отключение защиты для {target.DisplayName}."))
+        {
+            RefreshAll();
+            return;
+        }
+
+        target.Enabled = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void RemoveApp_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string appId)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        GuardedApp? target = cfg.GuardedApps.FirstOrDefault(a => a.Id == appId);
+        if (target is null)
+        {
+            return;
+        }
+
+        if (cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange($"Удаление {target.DisplayName} из списка защиты."))
+        {
+            return;
+        }
+
+        cfg.GuardedApps.RemoveAll(a => a.Id == appId);
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private void ToggleSettingsUnlock_Click(object sender, RoutedEventArgs e)
+    {
+        if (DateTime.UtcNow < _settingsUnlockedUntilUtc)
+        {
+            _settingsUnlockedUntilUtc = DateTime.MinValue;
+            RefreshAll();
+            return;
+        }
+
+        EnsureAuthorizedForSensitiveChange("Разблокировка настроек на 5 минут.");
+    }
+
+    private void Elevate_Click(object sender, RoutedEventArgs e)
+    {
+        if (ElevationHelper.RelaunchElevated(string.Empty))
+        {
+            _allowRealClose = true;
+            _exitApplication();
+        }
+    }
+
+    private void ExitApp_Click(object sender, RoutedEventArgs e) => _exitApplication();
+
+    private bool EnsureAdminOrWarn()
+    {
+        if (ElevationHelper.IsAdministrator())
+        {
+            return true;
+        }
+
+        MessageBoxResult res = System.Windows.MessageBox.Show(
+            this,
+            "Чтобы перехватывать запуск приложений до их старта, IpGuard должен быть запущен от имени администратора.\n\nПерезапустить с правами администратора сейчас?",
+            "IpGuard — нужны права администратора",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+
+        if (res == MessageBoxResult.Yes && ElevationHelper.RelaunchElevated(string.Empty))
+        {
+            _allowRealClose = true;
+            _exitApplication();
+        }
+
+        return false;
+    }
+}

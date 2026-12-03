@@ -1,0 +1,169 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using IpGuard.Models;
+using Microsoft.Win32.SafeHandles;
+
+namespace IpGuard.Services;
+
+public static class CleanupGuardian
+{
+    public static string BuildCleanExitEventName(int parentPid) => $"Local\\IpGuard_CleanExit_{parentPid}";
+
+    public static void CleanupNetworkLocks(
+        ConfigStore? configStore = null,
+        IHostsFileBackend? hostsBackend = null,
+        ISystemProxyBackend? proxyBackend = null)
+    {
+        try
+        {
+            new HostsSiteBlocker(hostsBackend).ClearBlockedDomains();
+        }
+        catch
+        {
+            // Best-effort hosts cleanup.
+        }
+
+        try
+        {
+            ConfigStore store = configStore ?? new ConfigStore();
+            if (File.Exists(store.FilePath))
+            {
+                GuardConfig cfg = store.LoadOrCreateDefault();
+                bool ownedPac = cfg.OwnedAutoConfigUrl;
+                string? prevPac = cfg.PreviousAutoConfigUrl;
+                if (SiteGuardProxy.CleanupOwnedSystemPac(ref ownedPac, ref prevPac, proxyBackend))
+                {
+                    cfg.OwnedAutoConfigUrl = ownedPac;
+                    cfg.PreviousAutoConfigUrl = prevPac;
+                    store.Save(cfg);
+                }
+
+                return;
+            }
+        }
+        catch
+        {
+            // Fall through to blind PAC cleanup below.
+        }
+
+        try
+        {
+            bool ownedPac = false;
+            string? prevPac = null;
+            SiteGuardProxy.CleanupOwnedSystemPac(ref ownedPac, ref prevPac, proxyBackend);
+        }
+        catch
+        {
+            // Ignore registry cleanup errors.
+        }
+    }
+
+    public static EventWaitHandle? SpawnForCurrentProcess(string? exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+        {
+            return null;
+        }
+
+        EventWaitHandle? cleanExitEvent = null;
+        try
+        {
+            int pid = Environment.ProcessId;
+            cleanExitEvent = new EventWaitHandle(false, EventResetMode.ManualReset, BuildCleanExitEventName(pid));
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = $"--cleanup-guardian {pid}",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            return cleanExitEvent;
+        }
+        catch
+        {
+            cleanExitEvent?.Dispose();
+            return null;
+        }
+    }
+
+    public static int RunGuardianLoop(int parentPid)
+    {
+        if (parentPid <= 0)
+        {
+            return 0;
+        }
+
+        try
+        {
+            using EventWaitHandle cleanExitEvent = new(false, EventResetMode.ManualReset, BuildCleanExitEventName(parentPid));
+            Process? parentProcess = null;
+            try
+            {
+                parentProcess = Process.GetProcessById(parentPid);
+            }
+            catch
+            {
+                if (!cleanExitEvent.WaitOne(0))
+                {
+                    CleanupNetworkLocks();
+                }
+
+                return 0;
+            }
+
+            using (parentProcess)
+            {
+                if (parentProcess.HasExited)
+                {
+                    if (!cleanExitEvent.WaitOne(0))
+                    {
+                        CleanupNetworkLocks();
+                    }
+
+                    return 0;
+                }
+
+                using BorrowedProcessWaitHandle parentWaitHandle = new(parentProcess.SafeHandle);
+                TrimCurrentProcessWorkingSet();
+                int signaled = WaitHandle.WaitAny([cleanExitEvent, parentWaitHandle]);
+                if (signaled == 1 && !cleanExitEvent.WaitOne(0))
+                {
+                    CleanupNetworkLocks();
+                }
+            }
+        }
+        catch
+        {
+            // Keep guardian exit completely quiet.
+        }
+
+        return 0;
+    }
+
+    private static void TrimCurrentProcessWorkingSet()
+    {
+        try
+        {
+            _ = SetProcessWorkingSetSize(GetCurrentProcess(), new nint(-1), new nint(-1));
+        }
+        catch
+        {
+            // Working set trimming is strictly a memory optimization.
+        }
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern nint GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetProcessWorkingSetSize(nint hProcess, nint dwMinimumWorkingSetSize, nint dwMaximumWorkingSetSize);
+
+    private sealed class BorrowedProcessWaitHandle : WaitHandle
+    {
+        public BorrowedProcessWaitHandle(SafeProcessHandle parentHandle)
+        {
+            SafeWaitHandle = new SafeWaitHandle(parentHandle.DangerousGetHandle(), ownsHandle: false);
+        }
+    }
+}

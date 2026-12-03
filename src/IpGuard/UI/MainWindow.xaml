@@ -1,0 +1,1397 @@
+<Window x:Class="IpGuard.UI.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Style="{StaticResource AppWindowStyle}"
+        Background="{StaticResource BgPrimaryBrush}"
+        Foreground="{StaticResource TextPrimaryBrush}"
+        Title="IpGuard (by frost) — Защита входа по IP"
+        Width="940"
+        Height="890"
+        MinWidth="840"
+        MinHeight="760"
+        WindowStartupLocation="CenterScreen">
+    <Grid Margin="22,18,22,20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="132"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <Grid Grid.Row="0" Margin="0,0,0,14">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Border x:Name="HeaderShieldBox"
+                        Grid.Column="0"
+                        Width="40"
+                        Height="40"
+                        CornerRadius="10"
+                        Background="#121B2D"
+                        BorderBrush="#243554"
+                        BorderThickness="1"
+                        Margin="0,0,14,0"
+                        VerticalAlignment="Center">
+                    <Path x:Name="HeaderShieldIcon"
+                          Data="M12,2 L4,5.5 V11.5 C4,16.8 7.4,21.5 12,23 C16.6,21.5 20,16.8 20,11.5 V5.5 Z"
+                          Fill="#60A5FA"
+                          Width="18"
+                          Height="20"
+                          Stretch="Uniform"
+                          HorizontalAlignment="Center"
+                          VerticalAlignment="Center"/>
+                </Border>
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="IpGuard"
+                                   FontSize="19"
+                                   FontWeight="Bold"
+                                   Foreground="{StaticResource TextPrimaryBrush}"
+                                   VerticalAlignment="Center"/>
+                        <TextBlock Style="{StaticResource BrandSignatureText}"
+                                   FontSize="13.5"
+                                   Margin="6,2,0,0"/>
+                        <Border x:Name="ProtectionBadge"
+                                Margin="10,0,0,0"
+                                Padding="10,3"
+                                CornerRadius="10"
+                                Background="#1C2332"
+                                BorderBrush="#2A3347"
+                                BorderThickness="1"
+                                VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal">
+                                <Ellipse x:Name="ProtectionDot"
+                                         Width="6"
+                                         Height="6"
+                                         Fill="#94A3B8"
+                                         Margin="0,0,6,0"
+                                         VerticalAlignment="Center"/>
+                                <TextBlock x:Name="ProtectionBadgeText"
+                                           Text="Защита выключена"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="#CBD5E1"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                    <TextBlock Text="Контроль внешнего IP, изоляция от утечек и щит от клика по VPN."
+                               Foreground="{StaticResource TextSecondaryBrush}"
+                               FontSize="12"
+                               TextWrapping="Wrap"
+                               Margin="0,3,0,0"/>
+                </StackPanel>
+            </Grid>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="AdminElevateButton"
+                        Content="Запустить от администратора"
+                        Style="{StaticResource DangerButton}"
+                        Visibility="Collapsed"
+                        Margin="0,0,8,0"
+                        Click="Elevate_Click"/>
+                <Button x:Name="SettingsLockButton"
+                        Style="{StaticResource GhostButton}"
+                        Click="ToggleSettingsUnlock_Click">
+                    <StackPanel Orientation="Horizontal">
+                        <Path x:Name="SettingsLockIcon"
+                              Data="M18,8H17V6A5,5 0 0,0 7,6V8H6A2,2 0 0,0 4,10V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V10A2,2 0 0,0 18,8M8.9,6A3.1,3.1 0 0,1 12,2.9A3.1,3.1 0 0,1 15.1,6V8H8.9V6Z"
+                              Fill="#94A3B8"
+                              Width="12"
+                              Height="14"
+                              Stretch="Uniform"
+                              VerticalAlignment="Center"
+                              Margin="0,0,7,0"/>
+                        <TextBlock x:Name="SettingsLockText"
+                                   Text="Настройки под кодом"
+                                   Foreground="#CBD5E1"/>
+                    </StackPanel>
+                </Button>
+                <Button x:Name="HeaderExitButton"
+                        Content="Выход"
+                        Style="{StaticResource GhostButton}"
+                        Margin="8,0,0,0"
+                        Padding="12,8"
+                        ToolTip="Закрыть IpGuard и временно снять все блокировки на время выхода"
+                        Click="ExitApp_Click"/>
+            </StackPanel>
+        </Grid>
+
+        <!-- First-run PIN Banner -->
+        <Border x:Name="FirstRunBanner"
+                Grid.Row="1"
+                Background="#0D221C"
+                BorderBrush="#194A3B"
+                BorderThickness="1"
+                CornerRadius="12"
+                Padding="16,12"
+                Margin="0,0,0,12"
+                Visibility="Collapsed">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Margin="0,0,18,0" VerticalAlignment="Center">
+                    <TextBlock Text="Шаг 1 — придумайте секретный код доступа"
+                               FontWeight="SemiBold"
+                               FontSize="14"
+                               Foreground="#6EE7B7"/>
+                    <TextBlock Text="Без этого кода нельзя будет выключить IpGuard, поменять разрешённый IP или убрать программу из списка."
+                               Foreground="#A7F3D0"
+                               Opacity="0.78"
+                               FontSize="12"
+                               TextWrapping="Wrap"
+                               Margin="0,3,0,0"/>
+                </StackPanel>
+                <Button Grid.Column="1"
+                        Content="Задать код и включить защиту"
+                        Style="{StaticResource PrimaryButton}"
+                        Padding="16,9"
+                        VerticalAlignment="Center"
+                        Click="SetupPinAndEnable_Click"/>
+            </Grid>
+        </Border>
+
+        <!-- Segmented Tab Bar -->
+        <Border Grid.Row="2"
+                Background="#0E111A"
+                BorderBrush="#1E2433"
+                BorderThickness="1"
+                CornerRadius="10"
+                Padding="4"
+                Margin="0,0,0,12"
+                HorizontalAlignment="Left">
+            <StackPanel Orientation="Horizontal">
+                <RadioButton x:Name="TabProtectionRadio"
+                             Style="{StaticResource SegmentedTabRadioButton}"
+                             IsChecked="True"
+                             Margin="0,0,4,0"
+                             Checked="NavTab_Checked">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="Защита и приложения" VerticalAlignment="Center"/>
+                        <Border Background="#182132"
+                                CornerRadius="6"
+                                Padding="6,1"
+                                Margin="8,0,0,0"
+                                VerticalAlignment="Center">
+                            <TextBlock x:Name="TabAppsCountText"
+                                       Text="0"
+                                       FontSize="11"
+                                       FontWeight="Bold"
+                                       Foreground="#94A3B8"/>
+                        </Border>
+                    </StackPanel>
+                </RadioButton>
+
+                <RadioButton x:Name="TabVpnIsolationRadio"
+                             Style="{StaticResource SegmentedTabRadioButton}"
+                             Margin="0,0,4,0"
+                             Checked="NavTab_Checked">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="VPN-щит и изоляция" VerticalAlignment="Center"/>
+                        <Border Background="#182132"
+                                CornerRadius="6"
+                                Padding="6,1"
+                                Margin="8,0,0,0"
+                                VerticalAlignment="Center">
+                            <TextBlock x:Name="TabVpnCountText"
+                                       Text="0"
+                                       FontSize="11"
+                                       FontWeight="Bold"
+                                       Foreground="#94A3B8"/>
+                        </Border>
+                    </StackPanel>
+                </RadioButton>
+
+                <RadioButton x:Name="TabSitesRadio"
+                             Style="{StaticResource SegmentedTabRadioButton}"
+                             Checked="NavTab_Checked">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="Сайты в браузере" VerticalAlignment="Center"/>
+                        <Border Background="#182132"
+                                CornerRadius="6"
+                                Padding="6,1"
+                                Margin="8,0,0,0"
+                                VerticalAlignment="Center">
+                            <TextBlock x:Name="TabSitesCountText"
+                                       Text="0"
+                                       FontSize="11"
+                                       FontWeight="Bold"
+                                       Foreground="#94A3B8"/>
+                        </Border>
+                    </StackPanel>
+                </RadioButton>
+            </StackPanel>
+        </Border>
+
+        <!-- Tab 1: Protection & Apps -->
+        <Grid x:Name="TabProtectionPanel" Grid.Row="3">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <!-- IP & Controls Row -->
+            <Grid Grid.Row="0" Margin="0,0,0,12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="1.15*"/>
+                    <ColumnDefinition Width="12"/>
+                    <ColumnDefinition Width="1*"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- IP Card -->
+                <Border Grid.Column="0" Style="{StaticResource CardBorder}">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="IP-адрес и VPN"
+                                       FontWeight="SemiBold"
+                                       FontSize="14"
+                                       Foreground="{StaticResource TextPrimaryBrush}"
+                                       VerticalAlignment="Center"/>
+                            <Border x:Name="IpMatchBadge"
+                                    Grid.Column="1"
+                                    Padding="9,3"
+                                    CornerRadius="8"
+                                    Background="#1C2332"
+                                    BorderBrush="#2A3347"
+                                    BorderThickness="1">
+                                <StackPanel Orientation="Horizontal">
+                                    <Ellipse x:Name="IpMatchDot"
+                                             Width="6"
+                                             Height="6"
+                                             Fill="#94A3B8"
+                                             Margin="0,0,6,0"
+                                             VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="IpMatchBadgeText"
+                                               Text="Проверка..."
+                                               FontSize="11.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="#CBD5E1"/>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <Border Background="#0E111A"
+                                BorderBrush="#1C2230"
+                                BorderThickness="1"
+                                CornerRadius="9"
+                                Padding="12,10"
+                                Margin="0,0,0,12">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="Текущий внешний IP"
+                                               Foreground="{StaticResource TextSecondaryBrush}"
+                                               FontSize="11.5"/>
+                                    <TextBlock x:Name="CurrentIpValueText"
+                                               Text="Проверяю..."
+                                               FontFamily="Consolas"
+                                               FontSize="17"
+                                               FontWeight="Bold"
+                                               Margin="0,2,0,0"/>
+                                </StackPanel>
+                                <Button Grid.Column="1"
+                                        Content="Обновить"
+                                        Style="{StaticResource GhostButton}"
+                                        VerticalAlignment="Center"
+                                        Click="CheckIpNow_Click"/>
+                            </Grid>
+                        </Border>
+
+                        <TextBlock Text="Разрешённый IP вашего VPS (можно несколько через запятую)"
+                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                   FontSize="11.5"
+                                   Margin="0,0,0,6"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="AllowedIpsBox"
+                                     Style="{StaticResource DarkTextBox}"
+                                     FontFamily="Consolas"
+                                     FontSize="13"/>
+                            <Button Grid.Column="1"
+                                    Content="Текущий"
+                                    Style="{StaticResource GhostButton}"
+                                    Margin="8,0,0,0"
+                                    Click="UseCurrentIp_Click"/>
+                            <Button Grid.Column="2"
+                                    Content="Сохранить"
+                                    Style="{StaticResource SecondaryButton}"
+                                    Padding="12,6"
+                                    Margin="8,0,0,0"
+                                    Click="SaveAllowedIps_Click"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Protection Options Card -->
+                <Border Grid.Column="2" Style="{StaticResource CardBorder}">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <TextBlock Grid.Row="0"
+                                   Text="Управление защитой"
+                                   FontWeight="SemiBold"
+                                   FontSize="14"
+                                   Foreground="{StaticResource TextPrimaryBrush}"
+                                   Margin="0,0,0,10"/>
+
+                        <Button x:Name="ToggleProtectionButton"
+                                Grid.Row="1"
+                                Content="Включить защиту"
+                                Style="{StaticResource PrimaryButton}"
+                                Height="36"
+                                Margin="0,0,0,10"
+                                Click="ToggleProtection_Click"/>
+
+                        <StackPanel Grid.Row="2" VerticalAlignment="Center">
+                            <CheckBox x:Name="CloseOnTrayHideCheck"
+                                      Style="{StaticResource ToggleSwitchCheckBox}"
+                                      Content="Выгружать из трея при сворачивании"
+                                      Margin="0,0,0,7"
+                                      Click="CloseOnTrayHideCheck_Click"/>
+                            <CheckBox x:Name="BlockAutostartCheck"
+                                      Style="{StaticResource ToggleSwitchCheckBox}"
+                                      Content="Запретить автозагрузку приложений"
+                                      Margin="0,0,0,7"
+                                      Click="BlockAutostartCheck_Click"/>
+                            <CheckBox x:Name="IsolateAppsCheck"
+                                      Style="{StaticResource ToggleSwitchCheckBox}"
+                                      Content="Изолировать от геолокации, LAN и IPv6"
+                                      Margin="0,0,0,7"
+                                      Click="IsolateAppsCheck_Click"/>
+                            <CheckBox x:Name="AutoStartCheck"
+                                      Style="{StaticResource ToggleSwitchCheckBox}"
+                                      Content="Автозапуск IpGuard с Windows"
+                                      Click="AutoStartCheck_Click"/>
+                        </StackPanel>
+
+                        <Grid Grid.Row="3" Margin="0,10,0,0">
+                            <TextBlock Text="Без вмешательства в Kill Switch VPN"
+                                       Foreground="{StaticResource TextMutedBrush}"
+                                       FontSize="11.5"
+                                       VerticalAlignment="Center"/>
+                            <Button HorizontalAlignment="Right"
+                                    Content="Сменить код"
+                                    Style="{StaticResource GhostButton}"
+                                    Click="ChangePin_Click"/>
+                        </Grid>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <!-- Guarded Apps List -->
+            <Border Grid.Row="1" Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0" Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0" Margin="0,0,16,0" VerticalAlignment="Center">
+                            <TextBlock Text="Защищённые приложения"
+                                       FontWeight="SemiBold"
+                                       FontSize="14.5"
+                                       Foreground="{StaticResource TextPrimaryBrush}"/>
+                            <TextBlock Text="При закрытии в трей (X) процесс выгружается из фона, автозагрузка блокируется, сеть вне VPN закрыта."
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="12"
+                                       TextTrimming="CharacterEllipsis"
+                                       Margin="0,2,0,0"/>
+                        </StackPanel>
+
+                        <Button Grid.Column="1"
+                                Style="{StaticResource SecondaryButton}"
+                                VerticalAlignment="Center"
+                                Padding="14,8"
+                                Click="AddApp_Click">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z"
+                                      Fill="#10B981"
+                                      Width="12"
+                                      Height="12"
+                                      Stretch="Uniform"
+                                      VerticalAlignment="Center"
+                                      Margin="0,0,7,0"/>
+                                <TextBlock Text="Добавить приложение"
+                                           Foreground="#F1F5F9"/>
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+
+                    <ListBox x:Name="GuardedAppsList"
+                             Grid.Row="1"
+                             Background="Transparent"
+                             BorderThickness="0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                <Setter Property="Focusable" Value="False"/>
+                                <Setter Property="Padding" Value="0"/>
+                                <Setter Property="Margin" Value="0,0,0,6"/>
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="ListBoxItem">
+                                            <ContentPresenter/>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="#0E111A"
+                                        BorderBrush="#1C2230"
+                                        BorderThickness="1"
+                                        CornerRadius="10"
+                                        Padding="14,10">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <Border Grid.Column="0"
+                                                Width="36"
+                                                Height="36"
+                                                CornerRadius="8"
+                                                Background="#131824"
+                                                BorderBrush="#222A3C"
+                                                BorderThickness="1"
+                                                Margin="0,0,12,0"
+                                                VerticalAlignment="Center">
+                                            <Image Source="{Binding IconSource}"
+                                                   Width="24"
+                                                   Height="24"
+                                                   RenderOptions.BitmapScalingMode="HighQuality"
+                                                   SnapsToDevicePixels="True"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"/>
+                                        </Border>
+
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,12,0">
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock Text="{Binding DisplayName}"
+                                                           Foreground="{StaticResource TextPrimaryBrush}"
+                                                           FontWeight="SemiBold"
+                                                           FontSize="13.5"/>
+                                                <Border Background="#181E2B"
+                                                        BorderBrush="#252E40"
+                                                        BorderThickness="1"
+                                                        CornerRadius="6"
+                                                        Padding="7,2"
+                                                        Margin="8,0,0,0"
+                                                        VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding KindLabel}"
+                                                               Foreground="{StaticResource TextSecondaryBrush}"
+                                                               FontSize="11"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding PathLine}"
+                                                       Foreground="{StaticResource TextMutedBrush}"
+                                                       FontSize="11.5"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       Margin="0,3,0,0"/>
+                                        </StackPanel>
+
+                                        <Border Grid.Column="2"
+                                                Background="{Binding StatusBg}"
+                                                CornerRadius="8"
+                                                Padding="10,4"
+                                                VerticalAlignment="Center"
+                                                Margin="0,0,14,0">
+                                            <TextBlock Text="{Binding StatusText}"
+                                                       Foreground="{Binding StatusFg}"
+                                                       FontSize="11.5"
+                                                       FontWeight="SemiBold"/>
+                                        </Border>
+
+                                        <CheckBox Grid.Column="3"
+                                                  Style="{StaticResource ToggleSwitchCheckBox}"
+                                                  IsChecked="{Binding Enabled, Mode=OneWay}"
+                                                  Tag="{Binding Id}"
+                                                  Click="AppToggle_Click"
+                                                  VerticalAlignment="Center"
+                                                  Margin="0,0,10,0"/>
+
+                                        <Button Grid.Column="4"
+                                                Content="Удалить"
+                                                Style="{StaticResource DangerButton}"
+                                                Padding="10,5"
+                                                Tag="{Binding Id}"
+                                                Click="RemoveApp_Click"/>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- Tab 2: VPN Shield, Link Interceptor & Geo/DNS Masking -->
+        <Grid x:Name="TabVpnIsolationPanel" Grid.Row="3" Visibility="Collapsed" Margin="0,0,0,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.12*"/>
+                <ColumnDefinition Width="12"/>
+                <ColumnDefinition Width="1*"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- Left Column: Pre-Click VPN Guard + Link Interception -->
+            <Grid Grid.Column="0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="12"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <!-- Pre-Click VPN Guard Card -->
+                <Border Grid.Row="0" Style="{StaticResource CardBorder}">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+
+                        <Grid Grid.Row="0" Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0" Margin="0,0,12,0" VerticalAlignment="Center">
+                                <TextBlock Text="VPN-щит (клик и клавиатура)"
+                                           FontWeight="SemiBold"
+                                           FontSize="14.5"
+                                           Foreground="{StaticResource TextPrimaryBrush}"/>
+                                <TextBlock Text="Срабатывает только когда VPN включён и открыты программы (при включении VPN не мешает)."
+                                           Foreground="{StaticResource TextSecondaryBrush}"
+                                           FontSize="11.5"
+                                           TextWrapping="Wrap"
+                                           Margin="0,2,0,0"/>
+                            </StackPanel>
+
+                            <Button Grid.Column="1"
+                                    Style="{StaticResource SecondaryButton}"
+                                    VerticalAlignment="Top"
+                                    Padding="12,6"
+                                    Click="AddVpnClient_Click">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Data="M19,13H13V19H11V13H5V11H11V5H13V11H19V13Z"
+                                          Fill="#10B981"
+                                          Width="11"
+                                          Height="11"
+                                          Stretch="Uniform"
+                                          VerticalAlignment="Center"
+                                          Margin="0,0,6,0"/>
+                                    <TextBlock Text="Добавить VPN" Foreground="#F1F5F9"/>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+
+                        <Border Grid.Row="1"
+                                Background="#0E111A"
+                                BorderBrush="#1C2230"
+                                BorderThickness="1"
+                                CornerRadius="9"
+                                Padding="11,8"
+                                Margin="0,0,0,8">
+                            <StackPanel>
+                                <CheckBox x:Name="VpnGuardCheck"
+                                          Style="{StaticResource ToggleSwitchCheckBox}"
+                                          Content="Закрывать приложения до нажатия в VPN"
+                                          Margin="0,0,0,6"
+                                          Click="VpnGuardCheck_Click"/>
+                                <CheckBox x:Name="RequirePinForVpnActionCheck"
+                                          Style="{StaticResource ToggleSwitchCheckBox}"
+                                          Content="Спрашивать подтверждение и код при действии в VPN"
+                                          Margin="0,0,0,7"
+                                          Click="RequirePinForVpnActionCheck_Click"/>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0"
+                                               Text="Пауза перед нажатием в VPN"
+                                               Foreground="{StaticResource TextSecondaryBrush}"
+                                               FontSize="12"
+                                               VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="VpnDelayCombo"
+                                              Grid.Column="1"
+                                              Style="{StaticResource DarkComboBox}"
+                                              Width="104"
+                                              Height="28"
+                                              SelectionChanged="VpnDelayCombo_SelectionChanged"/>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <ListBox x:Name="VpnClientsList"
+                                 Grid.Row="2"
+                                 Background="Transparent"
+                                 BorderThickness="0"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                    <Setter Property="Focusable" Value="False"/>
+                                    <Setter Property="Padding" Value="0"/>
+                                    <Setter Property="Margin" Value="0,0,0,6"/>
+                                    <Setter Property="Template">
+                                        <Setter.Value>
+                                            <ControlTemplate TargetType="ListBoxItem">
+                                                <ContentPresenter/>
+                                            </ControlTemplate>
+                                        </Setter.Value>
+                                    </Setter>
+                                </Style>
+                            </ListBox.ItemContainerStyle>
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Background="#0E111A"
+                                            BorderBrush="#1C2230"
+                                            BorderThickness="1"
+                                            CornerRadius="10"
+                                            Padding="10,8">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+
+                                            <Border Grid.Column="0"
+                                                    Width="30"
+                                                    Height="30"
+                                                    CornerRadius="7"
+                                                    Background="#131824"
+                                                    BorderBrush="#222A3C"
+                                                    BorderThickness="1"
+                                                    Margin="0,0,10,0"
+                                                    VerticalAlignment="Center">
+                                                <Image Source="{Binding IconSource}"
+                                                       Width="19"
+                                                       Height="19"
+                                                       RenderOptions.BitmapScalingMode="HighQuality"
+                                                       SnapsToDevicePixels="True"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center"/>
+                                            </Border>
+
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                <TextBlock Text="{Binding DisplayName}"
+                                                           Foreground="{StaticResource TextPrimaryBrush}"
+                                                           FontWeight="SemiBold"
+                                                           FontSize="12.5"/>
+                                                <TextBlock Text="{Binding Subtitle}"
+                                                           Foreground="{StaticResource TextMutedBrush}"
+                                                           FontSize="11"
+                                                           TextTrimming="CharacterEllipsis"
+                                                           Margin="0,1,0,0"/>
+                                            </StackPanel>
+
+                                            <Border Grid.Column="2"
+                                                    Background="{Binding StatusBg}"
+                                                    CornerRadius="7"
+                                                    Padding="8,3"
+                                                    VerticalAlignment="Center"
+                                                    Margin="0,0,8,0">
+                                                <TextBlock Text="{Binding StatusText}"
+                                                           Foreground="{Binding StatusFg}"
+                                                           FontSize="11"
+                                                           FontWeight="SemiBold"/>
+                                            </Border>
+
+                                            <CheckBox Grid.Column="3"
+                                                      Style="{StaticResource ToggleSwitchCheckBox}"
+                                                      IsChecked="{Binding Enabled, Mode=OneWay}"
+                                                      Tag="{Binding Id}"
+                                                      Click="VpnClientToggle_Click"
+                                                      VerticalAlignment="Center"
+                                                      Margin="0,0,8,0"/>
+
+                                            <Button Grid.Column="4"
+                                                    Content="Удалить"
+                                                    Style="{StaticResource DangerButton}"
+                                                    Padding="8,4"
+                                                    Tag="{Binding Id}"
+                                                    Click="RemoveVpnClient_Click"/>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </Grid>
+                </Border>
+
+                <!-- Link Interception Card -->
+                <Border Grid.Row="2" Style="{StaticResource CardBorder}" Padding="14">
+                    <StackPanel>
+                        <Grid Margin="0,0,0,4">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="Проверка переходов по ссылкам"
+                                       FontWeight="SemiBold"
+                                       FontSize="13.5"
+                                       Foreground="{StaticResource TextPrimaryBrush}"
+                                       VerticalAlignment="Center"/>
+                            <Border x:Name="LinkHandlerBadge"
+                                    Grid.Column="1"
+                                    Padding="8,2"
+                                    CornerRadius="7"
+                                    Background="#1C2332"
+                                    BorderBrush="#2A3347"
+                                    BorderThickness="1">
+                                <TextBlock x:Name="LinkHandlerBadgeText"
+                                           Text="Браузер системы"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="#CBD5E1"/>
+                            </Border>
+                        </Grid>
+
+                        <TextBlock Text="Ссылки tg://, claude:// и добавленные браузеры проверяются сами. Для проверки всех http/https ссылок из любых программ выберите браузер, где их открывать после проверки IP:"
+                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                   FontSize="11"
+                                   TextWrapping="Wrap"
+                                   Margin="0,0,0,8"/>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="8"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <ComboBox x:Name="PreferredBrowserCombo"
+                                      Grid.Column="0"
+                                      Style="{StaticResource DarkComboBox}"
+                                      Height="32"
+                                      SelectionChanged="PreferredBrowserCombo_SelectionChanged"/>
+                            <Button Grid.Column="2"
+                                    Content="Назначить в Windows"
+                                    Style="{StaticResource SecondaryButton}"
+                                    Padding="12,6"
+                                    Click="ConfigureLinkHandler_Click"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <!-- Right Column: VPN Geo Masking, Leak Audit & Background Control -->
+            <Border Grid.Column="2" Style="{StaticResource CardBorder}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0" Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="Маскировка под страну VPN"
+                                   FontWeight="SemiBold"
+                                   FontSize="14.5"
+                                   Foreground="{StaticResource TextPrimaryBrush}"
+                                   VerticalAlignment="Center"/>
+                        <Border x:Name="VpnCountryBadge"
+                                Grid.Column="1"
+                                Padding="8,2.5"
+                                CornerRadius="7"
+                                Background="#13261E"
+                                BorderBrush="#194A3B"
+                                BorderThickness="1">
+                            <TextBlock x:Name="VpnCountryBadgeText"
+                                       Text="Определение..."
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       Foreground="#6EE7B7"/>
+                        </Border>
+                    </Grid>
+
+                    <!-- Live Leak Audit Strip (2x2 pills) -->
+                    <UniformGrid Grid.Row="1" Columns="2" Margin="0,0,0,10">
+                        <Border x:Name="AuditFirewallBox" Background="#0E111A" BorderBrush="#1C2230" BorderThickness="1" CornerRadius="7" Padding="8,5" Margin="0,0,4,4">
+                            <TextBlock x:Name="AuditFirewallText" Text="LAN/IPv6: ..." FontSize="11" Foreground="#94A3B8"/>
+                        </Border>
+                        <Border x:Name="AuditDnsBox" Background="#0E111A" BorderBrush="#1C2230" BorderThickness="1" CornerRadius="7" Padding="8,5" Margin="4,0,0,4">
+                            <TextBlock x:Name="AuditDnsText" Text="DNS-щит: ..." FontSize="11" Foreground="#94A3B8"/>
+                        </Border>
+                        <Border x:Name="AuditConsentBox" Background="#0E111A" BorderBrush="#1C2230" BorderThickness="1" CornerRadius="7" Padding="8,5" Margin="0,0,4,0">
+                            <TextBlock x:Name="AuditConsentText" Text="Сенсоры/Geo: ..." FontSize="11" Foreground="#94A3B8"/>
+                        </Border>
+                        <Border x:Name="AuditTimezoneBox" Background="#0E111A" BorderBrush="#1C2230" BorderThickness="1" CornerRadius="7" Padding="8,5" Margin="4,0,0,0">
+                            <TextBlock x:Name="AuditTimezoneText" Text="Часовой пояс: ..." FontSize="11" Foreground="#94A3B8"/>
+                        </Border>
+                    </UniformGrid>
+
+                    <StackPanel Grid.Row="2" Margin="0,0,0,10">
+                        <CheckBox x:Name="BlockBackgroundTrafficCheck"
+                                  Style="{StaticResource ToggleSwitchCheckBox}"
+                                  Content="Блокировать сеть в фоне (Firewall)"
+                                  Margin="0,0,0,6"
+                                  Click="BlockBackgroundTrafficCheck_Click"/>
+                        <CheckBox x:Name="KillOnIpMismatchCheck"
+                                  Style="{StaticResource ToggleSwitchCheckBox}"
+                                  Content="Закрывать программы при смене IP / сбое сети"
+                                  Margin="0,0,0,6"
+                                  Click="KillOnIpMismatchCheck_Click"/>
+                        <CheckBox x:Name="BlockDnsLeaksCheck"
+                                  Style="{StaticResource ToggleSwitchCheckBox}"
+                                  Content="Блокировать DNS-утечки Windows (SMHNR)"
+                                  Margin="0,0,0,6"
+                                  Click="BlockDnsLeaksCheck_Click"/>
+                        <CheckBox x:Name="MaskAppGeoCheck"
+                                  Style="{StaticResource ToggleSwitchCheckBox}"
+                                  Content="Пояс (ICU + TZ) и WebRTC в программах"
+                                  Margin="0,0,0,6"
+                                  Click="MaskAppGeoCheck_Click"/>
+                        <CheckBox x:Name="ForceEnglishBrowserUiCheck"
+                                  Style="{StaticResource ToggleSwitchCheckBox}"
+                                  Content="Английский интерфейс браузеров (--lang=en-US)"
+                                  Click="ForceEnglishBrowserUiCheck_Click"/>
+                    </StackPanel>
+
+                    <Border Grid.Row="3"
+                            Background="#0D221C"
+                            BorderBrush="#194A3B"
+                            BorderThickness="1"
+                            CornerRadius="9"
+                            Padding="10,8"
+                            VerticalAlignment="Top">
+                        <TextBlock Text="Системные часы Windows не меняются. Часовой пояс VPS (например, Europe/Amsterdam) подменяется только внутри защищённых программ (перезапустите уже открытое приложение один раз). Доступны: VPN, Localhost/MCP, файлы, фото, камера и микрофон."
+                                   Foreground="#D1FAE5"
+                                   Opacity="0.9"
+                                   FontSize="11"
+                                   TextWrapping="Wrap"/>
+                    </Border>
+
+                    <Grid Grid.Row="4" Margin="0,10,0,0">
+                        <Button HorizontalAlignment="Stretch"
+                                Content="Очистить автозагрузку программ сейчас"
+                                Style="{StaticResource SecondaryButton}"
+                                Click="EnforceAutostartNow_Click"/>
+                    </Grid>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- Tab 3: Per-Site Browser IP Verification -->
+        <Grid x:Name="TabSitesPanel" Grid.Row="3" Visibility="Collapsed" Margin="0,0,0,12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="10"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
+
+            <!-- Site Guard Header & Controls Card -->
+            <Border Grid.Row="0" Style="{StaticResource CardBorder}" Padding="16,13">
+                <StackPanel>
+                    <Grid Margin="0,0,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,14,0" VerticalAlignment="Center">
+                            <TextBlock Text="Защита сайтов внутри любого браузера"
+                                       FontWeight="SemiBold"
+                                       FontSize="14.5"
+                                       Foreground="{StaticResource TextPrimaryBrush}"/>
+                            <TextBlock Text="Двойной щит (PAC 127.0.0.1 + блокировка через Hosts и сброс DNS): работает в Яндекс Браузере, Chrome, Edge, Brave, Opera и Firefox без расширений."
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="11.5"
+                                       TextWrapping="Wrap"
+                                       Margin="0,2,0,0"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
+                            <Button Content="Проверить щит"
+                                    Style="{StaticResource GhostButton}"
+                                    Padding="10,4"
+                                    Margin="0,0,8,0"
+                                    Click="TestSiteGuard_Click"/>
+                            <Border x:Name="SiteGuardStatusBadge"
+                                    Padding="10,4"
+                                    CornerRadius="8"
+                                    Background="#1C2332"
+                                    BorderBrush="#2A3347"
+                                    BorderThickness="1">
+                                <TextBlock x:Name="SiteGuardStatusText"
+                                           Text="Выключено"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="#CBD5E1"/>
+                            </Border>
+                        </StackPanel>
+                    </Grid>
+
+                    <!-- Inline Warning Banner when Main Protection is OFF -->
+                    <Border x:Name="SiteGuardProtectionOffBanner"
+                            Visibility="Collapsed"
+                            Background="#36220E"
+                            BorderBrush="#663E15"
+                            BorderThickness="1"
+                            CornerRadius="8"
+                            Padding="10,6"
+                            Margin="0,2,0,8">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0"
+                                       Text="Общая защита IpGuard сейчас выключена — проверка сайтов и блокировка на паузе."
+                                       Foreground="#FDE68A"
+                                       FontSize="11.5"
+                                       FontWeight="SemiBold"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,10,0"/>
+                            <Button Grid.Column="1"
+                                    Content="Включить защиту"
+                                    Style="{StaticResource PrimaryButton}"
+                                    Padding="12,4"
+                                    FontSize="11.5"
+                                    Click="EnableProtectionQuick_Click"/>
+                        </Grid>
+                    </Border>
+
+                    <Grid Margin="0,2,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <CheckBox x:Name="SiteGuardEnabledCheck"
+                                  Grid.Column="0"
+                                  Style="{StaticResource ToggleSwitchCheckBox}"
+                                  Content="Проверять IP сайтов (PAC + Hosts-щит)"
+                                  Click="SiteGuardEnabledCheck_Click"/>
+                        <CheckBox x:Name="ShowSiteCheckBannerCheck"
+                                  Grid.Column="2"
+                                  Style="{StaticResource ToggleSwitchCheckBox}"
+                                  Content="Уведомление при проверке сайта"
+                                  Click="ShowSiteCheckBannerCheck_Click"/>
+                    </Grid>
+
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="Пакеты (папка):"
+                                   Foreground="{StaticResource TextMutedBrush}"
+                                   FontSize="11.5"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,8,4"/>
+                        <ItemsControl x:Name="SitePacksControl" Grid.Column="1">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <WrapPanel Orientation="Horizontal"/>
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Button Content="{Binding ButtonText}"
+                                            Tag="{Binding Id}"
+                                            ToolTip="{Binding TooltipText}"
+                                            Background="{Binding BgBrush}"
+                                            BorderBrush="{Binding BorderBrush}"
+                                            Foreground="{Binding FgBrush}"
+                                            Style="{StaticResource GhostButton}"
+                                            Padding="10,4"
+                                            Margin="0,0,6,4"
+                                            Click="AddDomainPack_Click"/>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </Grid>
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="10"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Border Grid.Column="0"
+                                Background="#0E111A"
+                                BorderBrush="#232B3E"
+                                BorderThickness="1"
+                                CornerRadius="8"
+                                Padding="11,0"
+                                Height="34">
+                            <Grid VerticalAlignment="Center">
+                                <TextBox x:Name="NewFolderNameBox"
+                                         Background="Transparent"
+                                         BorderThickness="0"
+                                         Foreground="{StaticResource TextPrimaryBrush}"
+                                         CaretBrush="{StaticResource TextPrimaryBrush}"
+                                         FontSize="12.5"
+                                         Padding="0"
+                                         VerticalContentAlignment="Center"
+                                         TextChanged="NewFolderNameBox_TextChanged"
+                                         KeyDown="NewFolderNameBox_KeyDown"/>
+                                <TextBlock x:Name="NewFolderNamePlaceholder"
+                                           Text="Создать свою папку (например: Работа, Крипта) или сразу домен (example.com)..."
+                                           Foreground="{StaticResource TextMutedBrush}"
+                                           FontSize="11.5"
+                                           IsHitTestVisible="False"
+                                           VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis"/>
+                            </Grid>
+                        </Border>
+                        <Button Grid.Column="2"
+                                Content="+ Создать папку"
+                                Style="{StaticResource SecondaryButton}"
+                                Height="34"
+                                Padding="14,6"
+                                Click="CreateSiteFolder_Click"/>
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <!-- Collapsible Site Folders Card -->
+            <Border Grid.Row="2" Style="{StaticResource CardBorder}" Padding="16,13">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0" Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                            <TextBlock Text="Папки защищённых сайтов"
+                                       FontWeight="SemiBold"
+                                       FontSize="14.5"
+                                       Foreground="{StaticResource TextPrimaryBrush}"/>
+                            <TextBlock Text="Нажмите на папку, чтобы раскрыть список доменов или добавить свой сайт внутрь."
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="11.5"
+                                       TextWrapping="Wrap"
+                                       Margin="0,2,0,0"/>
+                        </StackPanel>
+                        <Button Grid.Column="1"
+                                Content="Очистить всё"
+                                Style="{StaticResource GhostButton}"
+                                VerticalAlignment="Center"
+                                Padding="11,5"
+                                Click="ClearDomains_Click"/>
+                    </Grid>
+
+                    <ListBox x:Name="SiteFoldersList"
+                             Grid.Row="1"
+                             Background="Transparent"
+                             BorderThickness="0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                <Setter Property="Focusable" Value="False"/>
+                                <Setter Property="Padding" Value="0"/>
+                                <Setter Property="Margin" Value="0,0,0,6"/>
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="ListBoxItem">
+                                            <ContentPresenter/>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="#0E111A"
+                                        BorderBrush="#1C2230"
+                                        BorderThickness="1"
+                                        CornerRadius="10"
+                                        Padding="12,9">
+                                    <StackPanel>
+                                        <!-- Folder Header Row -->
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+
+                                            <Button Grid.Column="0"
+                                                    Tag="{Binding Id}"
+                                                    Background="Transparent"
+                                                    BorderThickness="0"
+                                                    Padding="0"
+                                                    HorizontalContentAlignment="Stretch"
+                                                    Cursor="Hand"
+                                                    Click="ToggleFolderExpand_Click">
+                                                <Button.Template>
+                                                    <ControlTemplate TargetType="Button">
+                                                        <ContentPresenter/>
+                                                    </ControlTemplate>
+                                                </Button.Template>
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding ChevronText}"
+                                                               Foreground="#94A3B8"
+                                                               FontSize="12"
+                                                               Width="14"
+                                                               VerticalAlignment="Center"
+                                                               Margin="0,0,6,0"/>
+                                                    <Border Width="28"
+                                                            Height="28"
+                                                            CornerRadius="7"
+                                                            Background="#131824"
+                                                            BorderBrush="#222A3C"
+                                                            BorderThickness="1"
+                                                            Margin="0,0,10,0"
+                                                            VerticalAlignment="Center">
+                                                        <Path Data="M10,4H4C2.89,4 2,4.89 2,6V18A2,2 0 0,0 4,20H20A2,2 0 0,0 22,18V8C22,6.89 21.1,6 20,6H12L10,4Z"
+                                                              Fill="{Binding FolderIconBrush}"
+                                                              Width="14"
+                                                              Height="12"
+                                                              Stretch="Uniform"
+                                                              HorizontalAlignment="Center"
+                                                              VerticalAlignment="Center"/>
+                                                    </Border>
+                                                    <TextBlock Text="{Binding Name}"
+                                                               Foreground="{StaticResource TextPrimaryBrush}"
+                                                               FontWeight="SemiBold"
+                                                               FontSize="13.5"
+                                                               VerticalAlignment="Center"/>
+                                                    <Border Background="#181E2B"
+                                                            BorderBrush="#252E40"
+                                                            BorderThickness="1"
+                                                            CornerRadius="6"
+                                                            Padding="7,1.5"
+                                                            Margin="8,0,0,0"
+                                                            VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding DomainCountLabel}"
+                                                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                                                   FontSize="11"/>
+                                                    </Border>
+                                                </StackPanel>
+                                            </Button>
+
+                                            <Border Grid.Column="1"
+                                                    Background="{Binding StatusBg}"
+                                                    CornerRadius="8"
+                                                    Padding="9,3.5"
+                                                    VerticalAlignment="Center"
+                                                    Margin="8,0,10,0">
+                                                <TextBlock Text="{Binding StatusText}"
+                                                           Foreground="{Binding StatusFg}"
+                                                           FontSize="11"
+                                                           FontWeight="SemiBold"/>
+                                            </Border>
+
+                                            <CheckBox Grid.Column="2"
+                                                      Style="{StaticResource ToggleSwitchCheckBox}"
+                                                      IsChecked="{Binding Enabled, Mode=OneWay}"
+                                                      Tag="{Binding Id}"
+                                                      Click="SiteFolderToggle_Click"
+                                                      VerticalAlignment="Center"
+                                                      Margin="0,0,10,0"/>
+
+                                            <Button Grid.Column="3"
+                                                    Content="Удалить"
+                                                    Style="{StaticResource DangerButton}"
+                                                    Padding="10,4.5"
+                                                    Tag="{Binding Id}"
+                                                    Click="RemoveSiteFolder_Click"/>
+                                        </Grid>
+
+                                        <!-- Expanded Domain List + Inline Add -->
+                                        <StackPanel Visibility="{Binding ExpandedVisibility}"
+                                                    Margin="20,10,0,2">
+                                            <Grid Margin="0,0,0,8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="8"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBox Grid.Column="0"
+                                                         Tag="{Binding Id}"
+                                                         Style="{StaticResource DarkTextBox}"
+                                                         FontFamily="Consolas"
+                                                         FontSize="12"
+                                                         Height="30"
+                                                         Padding="8,4"
+                                                         ToolTip="Добавить домен или несколько через запятую (например: chat.openai.com, sora.com)"
+                                                         KeyDown="FolderDomainInput_KeyDown"/>
+                                                <Button Grid.Column="2"
+                                                        Content="+ Добавить сайт"
+                                                        Style="{StaticResource SecondaryButton}"
+                                                        Tag="{Binding Id}"
+                                                        Padding="11,4"
+                                                        Height="30"
+                                                        Click="AddDomainToFolder_Click"/>
+                                            </Grid>
+
+                                            <ItemsControl ItemsSource="{Binding DomainRows}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Border Background="#131825"
+                                                                BorderBrush="#1F2738"
+                                                                BorderThickness="1"
+                                                                CornerRadius="7"
+                                                                Padding="10,5"
+                                                                Margin="0,0,0,4">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                    <ColumnDefinition Width="Auto"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <TextBlock Grid.Column="0"
+                                                                           Text="{Binding Domain}"
+                                                                           Foreground="{StaticResource TextPrimaryBrush}"
+                                                                           FontFamily="Consolas"
+                                                                           FontSize="12.5"
+                                                                           VerticalAlignment="Center"/>
+                                                                <TextBlock Grid.Column="1"
+                                                                           Text="{Binding SubdomainLabel}"
+                                                                           Foreground="{StaticResource TextMutedBrush}"
+                                                                           FontFamily="Consolas"
+                                                                           FontSize="11"
+                                                                           Margin="8,0,0,0"
+                                                                           VerticalAlignment="Center"/>
+                                                                <Border Grid.Column="3"
+                                                                        Background="{Binding StatusBg}"
+                                                                        CornerRadius="6"
+                                                                        Padding="7,2"
+                                                                        Margin="8,0,8,0"
+                                                                        VerticalAlignment="Center">
+                                                                    <TextBlock Text="{Binding StatusText}"
+                                                                               Foreground="{Binding StatusFg}"
+                                                                               FontSize="10.5"
+                                                                               FontWeight="SemiBold"/>
+                                                                </Border>
+                                                                <Button Grid.Column="4"
+                                                                        Style="{StaticResource GhostButton}"
+                                                                        Padding="6,2"
+                                                                        Tag="{Binding}"
+                                                                        ToolTip="Убрать домен из папки"
+                                                                        Click="RemoveDomainFromFolder_Click">
+                                                                    <Path Data="M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z"
+                                                                          Fill="#94A3B8"
+                                                                          Width="9"
+                                                                          Height="9"
+                                                                          Stretch="Uniform"/>
+                                                                </Button>
+                                                            </Grid>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- Activity Log -->
+        <Border Grid.Row="4" Style="{StaticResource CardBorder}" Padding="16,12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0"
+                           Text="Журнал событий"
+                           FontWeight="SemiBold"
+                           FontSize="13"
+                           Foreground="{StaticResource TextPrimaryBrush}"
+                           Margin="0,0,0,6"/>
+                <ListBox x:Name="ActivityLogList"
+                         Grid.Row="1"
+                         Background="Transparent"
+                         BorderThickness="0"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemContainerStyle>
+                        <Style TargetType="ListBoxItem">
+                            <Setter Property="Focusable" Value="False"/>
+                            <Setter Property="Padding" Value="0,2.5"/>
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="ListBoxItem">
+                                        <ContentPresenter/>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </ListBox.ItemContainerStyle>
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="{Binding TimeText}"
+                                           FontFamily="Consolas"
+                                           Foreground="{StaticResource TextMutedBrush}"
+                                           FontSize="11.5"
+                                           VerticalAlignment="Center"
+                                           Margin="0,0,10,0"/>
+                                <TextBlock Text="{Binding Message}"
+                                           Foreground="{Binding MessageBrush}"
+                                           FontSize="12"
+                                           TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>
