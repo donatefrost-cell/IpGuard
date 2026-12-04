@@ -4,8 +4,8 @@ namespace IpGuard.UI;
 
 public sealed class TrayManager : IDisposable
 {
-    private static readonly TimeSpan MinBalloonInterval = TimeSpan.FromSeconds(8);
-    private static readonly TimeSpan IdenticalBalloonInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan MinBalloonInterval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan IdenticalBalloonInterval = TimeSpan.FromSeconds(90);
 
     private readonly System.Windows.Forms.NotifyIcon _notifyIcon;
     private readonly System.Windows.Forms.ContextMenuStrip _menu;

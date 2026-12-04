@@ -84,7 +84,12 @@ public sealed class HostsSiteBlocker
         "platform",
         "console",
         "cdn",
-        "web"
+        "web",
+        "app",
+        "accounts",
+        "login",
+        "id",
+        "ws"
     ];
 
     private readonly IHostsFileBackend _backend;

@@ -11,7 +11,8 @@ public sealed record LaunchEnvironmentOptions(
     string? IanaTimezone,
     bool MaskLocaleAndWebRtc,
     bool ForceEnglishBrowserUi = false,
-    string? IcuTimezoneDir = null);
+    string? IcuTimezoneDir = null,
+    string? UserDataDir = null);
 
 public static partial class ProcessLauncher
 {
@@ -50,6 +51,22 @@ public static partial class ProcessLauncher
         ["ChatGPT.exe"] = "chatgpt-desktop.exe"
     };
 
+    private static readonly HashSet<string> ShellBrokerExes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "explorer.exe",
+        "svchost.exe",
+        "RuntimeBroker.exe",
+        "ShellExperienceHost.exe",
+        "StartMenuExperienceHost.exe",
+        "SearchHost.exe",
+        "ApplicationFrameHost.exe",
+        "cmd.exe",
+        "conhost.exe",
+        "IpGuard.exe",
+        "dllhost.exe",
+        "sihost.exe"
+    };
+
     public static bool Launch(
         GuardedApp app,
         string? rawTargetExe,
@@ -65,7 +82,30 @@ public static partial class ProcessLauncher
 
             if (app.IsMsix)
             {
-                // Protocol links (e.g., claude://...) bypass AppsFolder argument limits directly.
+                // Prefer the WindowsApps AppExecutionAlias so TZ, ICU_TIMEZONE_FILES_DIR, LANG and Chromium flags take effect cleanly,
+                // even when handling claude:// protocol links.
+                string? aliasPath = TryFindMsixExecutionAliasPath(app);
+                if (!string.IsNullOrWhiteSpace(aliasPath))
+                {
+                    string effectiveArgs = !string.IsNullOrWhiteSpace(extraArgs)
+                        ? extraArgs
+                        : (!string.IsNullOrWhiteSpace(extractedUrl) ? $"\"{extractedUrl}\"" : string.Empty);
+                    try
+                    {
+                        ProcessStartInfo aliasPsi = BuildConfiguredStartInfo(aliasPath, app.ExeName, effectiveArgs, envOptions);
+                        if (StartProcessPreservingIntegrity(aliasPsi))
+                        {
+                            errorMessage = null;
+                            return true;
+                        }
+                    }
+                    catch
+                    {
+                        // Fall back to protocol shell launch or explorer.exe shell:AppsFolder\{app.Aumid} below if alias launch fails.
+                    }
+                }
+
+                // Protocol links (e.g., claude://...) bypass AppsFolder argument limits when no alias is available.
                 if (!string.IsNullOrWhiteSpace(extractedUrl) &&
                     extractedUrl.StartsWith("claude:", StringComparison.OrdinalIgnoreCase))
                 {
@@ -76,25 +116,6 @@ public static partial class ProcessLauncher
                     });
                     errorMessage = null;
                     return true;
-                }
-
-                // Prefer the WindowsApps AppExecutionAlias so TZ, ICU_TIMEZONE_FILES_DIR, LANG and Chromium flags take effect cleanly.
-                string? aliasPath = TryFindMsixExecutionAliasPath(app);
-                if (!string.IsNullOrWhiteSpace(aliasPath))
-                {
-                    try
-                    {
-                        ProcessStartInfo aliasPsi = BuildConfiguredStartInfo(aliasPath, app.ExeName, extraArgs, envOptions);
-                        if (StartProcessPreservingIntegrity(aliasPsi))
-                        {
-                            errorMessage = null;
-                            return true;
-                        }
-                    }
-                    catch
-                    {
-                        // Fall back to explorer.exe shell:AppsFolder\{app.Aumid} below if alias launch fails.
-                    }
                 }
 
                 ProcessStartInfo psi = new()
@@ -133,9 +154,10 @@ public static partial class ProcessLauncher
         LaunchEnvironmentOptions? envOptions,
         out string? errorMessage)
     {
-        if (string.IsNullOrWhiteSpace(url))
+        string? cleanUrl = SanitizeExternalUrl(url);
+        if (string.IsNullOrWhiteSpace(cleanUrl))
         {
-            errorMessage = "Пустая ссылка.";
+            errorMessage = "Некорректная или небезопасная ссылка (поддерживаются только http/https).";
             return false;
         }
 
@@ -150,11 +172,7 @@ public static partial class ProcessLauncher
         }
 
         string exeName = Path.GetFileName(resolved);
-        string rawArg = IsChromiumOrElectronExe(exeName)
-            ? $"--single-argument \"{url}\""
-            : string.Equals(exeName, "firefox.exe", StringComparison.OrdinalIgnoreCase)
-                ? $"-new-tab \"{url}\""
-                : $"\"{url}\"";
+        string rawArg = BuildBrowserLaunchArgs(exeName, cleanUrl, envOptions?.UserDataDir);
 
         try
         {
@@ -168,6 +186,49 @@ public static partial class ProcessLauncher
             errorMessage = $"Не удалось открыть ссылку: {ex.Message}";
             return false;
         }
+    }
+
+    public static bool LaunchCleanAiBrowser(
+        string? cleanBrowserPath,
+        string url,
+        LaunchEnvironmentOptions? envOptions,
+        out string? errorMessage)
+    {
+        string? resolved = !string.IsNullOrWhiteSpace(cleanBrowserPath) && File.Exists(cleanBrowserPath)
+            ? cleanBrowserPath
+            : ConfigStore.FindDefaultCleanAiBrowserPath();
+
+        if (string.IsNullOrWhiteSpace(resolved) || !File.Exists(resolved))
+        {
+            errorMessage = "Не найден чистый браузер (Chrome/Edge/Brave/Firefox). Установите один из них или выберите во вкладке «VPN и изоляция».";
+            return false;
+        }
+
+        string profileDir = GetIsolatedAiBrowserProfileDir();
+        LaunchEnvironmentOptions isolatedOpts = envOptions is null
+            ? new LaunchEnvironmentOptions(null, MaskLocaleAndWebRtc: true, ForceEnglishBrowserUi: true, IcuTimezoneDir: null, UserDataDir: profileDir)
+            : envOptions with
+            {
+                MaskLocaleAndWebRtc = true,
+                ForceEnglishBrowserUi = true,
+                UserDataDir = profileDir
+            };
+
+        return LaunchUrlInBrowser(resolved, url, isolatedOpts, out errorMessage);
+    }
+
+    public static string GetIsolatedAiBrowserProfileDir() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IpGuard", "AiBrowserProfile");
+
+    public static bool IsYandexBrowserExe(string? exeNameOrPath)
+    {
+        if (string.IsNullOrWhiteSpace(exeNameOrPath))
+        {
+            return false;
+        }
+
+        string name = Path.GetFileName(exeNameOrPath.Trim());
+        return string.Equals(name, "browser.exe", StringComparison.OrdinalIgnoreCase);
     }
 
     public static string? ExtractUrlFromArgs(string? args)
@@ -186,6 +247,76 @@ public static partial class ProcessLauncher
         return match.Value.TrimEnd('"', '\'', ')', ']');
     }
 
+    public static string? SanitizeExternalUrl(string? rawUrl)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl))
+        {
+            return null;
+        }
+
+        string cleaned = rawUrl
+            .Replace("\r", string.Empty, StringComparison.Ordinal)
+            .Replace("\n", string.Empty, StringComparison.Ordinal)
+            .Replace("\0", string.Empty, StringComparison.Ordinal)
+            .Trim();
+
+        while (cleaned.Length >= 2 &&
+               ((cleaned[0] == '"' && cleaned[^1] == '"') ||
+                (cleaned[0] == '\'' && cleaned[^1] == '\'')))
+        {
+            cleaned = cleaned[1..^1].Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(cleaned))
+        {
+            return null;
+        }
+
+        cleaned = cleaned
+            .Replace("\"", "%22", StringComparison.Ordinal)
+            .Replace(" ", "%20", StringComparison.Ordinal);
+
+        if (!Uri.TryCreate(cleaned, UriKind.Absolute, out Uri? uri) ||
+            string.IsNullOrWhiteSpace(uri.Host))
+        {
+            return null;
+        }
+
+        bool isHttpOrHttps = string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        return isHttpOrHttps ? cleaned : null;
+    }
+
+    internal static string BuildBrowserLaunchArgs(string exeName, string url, string? userDataDir)
+    {
+        bool hasIsolatedProfile = !string.IsNullOrWhiteSpace(userDataDir);
+        if (IsChromiumOrElectronExe(exeName))
+        {
+            return $"-- \"{url}\"";
+        }
+
+        if (string.Equals(Path.GetFileName(exeName.Trim()), "firefox.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            if (hasIsolatedProfile)
+            {
+                try
+                {
+                    Directory.CreateDirectory(userDataDir!);
+                }
+                catch
+                {
+                    // Ignore directory creation failure; Firefox will still attempt or report.
+                }
+
+                return $"-no-remote -profile \"{userDataDir}\" \"{url}\"";
+            }
+
+            return $"-new-tab \"{url}\"";
+        }
+
+        return $"\"{url}\"";
+    }
+
     public static bool IsChromiumOrElectronExe(string? exeName) =>
         !string.IsNullOrWhiteSpace(exeName) &&
         ChromiumOrElectronExes.Contains(Path.GetFileName(exeName.Trim()));
@@ -194,7 +325,8 @@ public static partial class ProcessLauncher
         string exeName,
         string? extraArgs,
         bool maskLocaleAndWebRtc,
-        bool forceEnglishUi = false)
+        bool forceEnglishUi = false,
+        string? userDataDir = null)
     {
         string baseArgs = extraArgs?.Trim() ?? string.Empty;
         if (!IsChromiumOrElectronExe(exeName))
@@ -203,14 +335,46 @@ public static partial class ProcessLauncher
         }
 
         List<string> injected = [];
+        if (!string.IsNullOrWhiteSpace(userDataDir) &&
+            !baseArgs.Contains("--user-data-dir=", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                Directory.CreateDirectory(userDataDir);
+            }
+            catch
+            {
+                // Ignore directory creation failure; Chromium will still attempt or report.
+            }
+
+            injected.Add($"--user-data-dir=\"{userDataDir}\"");
+            if (!baseArgs.Contains("--no-first-run", StringComparison.OrdinalIgnoreCase))
+            {
+                injected.Add("--no-first-run");
+            }
+
+            if (!baseArgs.Contains("--no-default-browser-check", StringComparison.OrdinalIgnoreCase))
+            {
+                injected.Add("--no-default-browser-check");
+            }
+        }
+
         if (forceEnglishUi && !baseArgs.Contains("--lang=", StringComparison.OrdinalIgnoreCase))
         {
             injected.Add("--lang=en-US");
         }
 
-        if (maskLocaleAndWebRtc && !baseArgs.Contains("--force-webrtc-ip-handling-policy", StringComparison.OrdinalIgnoreCase))
+        if (maskLocaleAndWebRtc)
         {
-            injected.Add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+            if (!baseArgs.Contains("--force-webrtc-ip-handling-policy", StringComparison.OrdinalIgnoreCase))
+            {
+                injected.Add("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+            }
+
+            if (!baseArgs.Contains("--disable-quic", StringComparison.OrdinalIgnoreCase))
+            {
+                injected.Add("--disable-quic");
+            }
         }
 
         if (injected.Count == 0)
@@ -292,7 +456,7 @@ public static partial class ProcessLauncher
     {
         bool mask = envOptions?.MaskLocaleAndWebRtc == true;
         bool forceEn = envOptions?.ForceEnglishBrowserUi == true;
-        string finalArgs = ApplyChromiumHardeningArgs(exeName, extraArgs, mask, forceEn);
+        string finalArgs = ApplyChromiumHardeningArgs(exeName, extraArgs, mask, forceEn, envOptions?.UserDataDir);
 
         ProcessStartInfo psi = new()
         {
@@ -451,7 +615,7 @@ public static partial class ProcessLauncher
         }
     }
 
-    private static byte[] BuildUnicodeEnvironmentBlock(IDictionary<string, string?> env)
+    internal static byte[] BuildUnicodeEnvironmentBlock(IDictionary<string, string?> env)
     {
         StringBuilder sb = new();
         foreach (KeyValuePair<string, string?> kv in env.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
@@ -533,6 +697,101 @@ public static partial class ProcessLauncher
         return configuredPath ?? rawTargetExe;
     }
 
+    public static string? DetectLinkCallerExeName(int currentPid)
+    {
+        try
+        {
+            int pid = currentPid > 0 ? currentPid : Environment.ProcessId;
+            for (int hop = 0; hop < 4; hop++)
+            {
+                int parentPid = TryGetParentProcessId(pid);
+                if (parentPid <= 4 || parentPid == pid)
+                {
+                    break;
+                }
+
+                string? parentExe = TryGetProcessExeName(parentPid);
+                if (!string.IsNullOrWhiteSpace(parentExe) && !ShellBrokerExes.Contains(parentExe))
+                {
+                    return parentExe;
+                }
+
+                pid = parentPid;
+            }
+        }
+        catch
+        {
+            // Fall through to foreground window check below.
+        }
+
+        try
+        {
+            nint fgHwnd = GetForegroundWindow();
+            if (fgHwnd != nint.Zero)
+            {
+                _ = GetWindowThreadProcessId(fgHwnd, out uint fgPid);
+                if (fgPid > 4 && fgPid != (uint)Environment.ProcessId)
+                {
+                    string? fgExe = TryGetProcessExeName((int)fgPid);
+                    if (!string.IsNullOrWhiteSpace(fgExe) && !ShellBrokerExes.Contains(fgExe))
+                    {
+                        return fgExe;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore UI/window inspection failures.
+        }
+
+        return null;
+    }
+
+    private static string? TryGetProcessExeName(int pid)
+    {
+        try
+        {
+            using Process proc = Process.GetProcessById(pid);
+            return string.IsNullOrWhiteSpace(proc.ProcessName) ? null : $"{proc.ProcessName}.exe";
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static int TryGetParentProcessId(int pid)
+    {
+        nint hProc = OpenProcess(ProcessQueryLimitedInformation, false, (uint)pid);
+        if (hProc == nint.Zero)
+        {
+            return 0;
+        }
+
+        try
+        {
+            PROCESS_BASIC_INFORMATION pbi = default;
+            int status = NtQueryInformationProcess(hProc, 0, ref pbi, Marshal.SizeOf<PROCESS_BASIC_INFORMATION>(), out _);
+            return status == 0 ? (int)pbi.InheritedFromUniqueProcessId : 0;
+        }
+        finally
+        {
+            _ = CloseHandle(hProc);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_BASIC_INFORMATION
+    {
+        public nint Reserved1;
+        public nint PebBaseAddress;
+        public nint Reserved2_0;
+        public nint Reserved2_1;
+        public nint UniqueProcessId;
+        public nint InheritedFromUniqueProcessId;
+    }
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct STARTUPINFOW
     {
@@ -567,6 +826,17 @@ public static partial class ProcessLauncher
 
     [DllImport("user32.dll")]
     private static extern nint GetShellWindow();
+
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(
+        nint processHandle,
+        int processInformationClass,
+        ref PROCESS_BASIC_INFORMATION processInformation,
+        int processInformationLength,
+        out int returnLength);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);

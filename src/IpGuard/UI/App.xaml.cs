@@ -74,7 +74,24 @@ public partial class App : System.Windows.Application
         string? openUrlArg = GetArgValue(e.Args, "--open-url");
         if (!string.IsNullOrWhiteSpace(openUrlArg))
         {
-            InterceptWindow urlWindow = new(openUrlArg, _configStore);
+            GuardConfig cfg = _configStore.LoadOrCreateDefault();
+            string? callerExe = ProcessLauncher.DetectLinkCallerExeName(Environment.ProcessId);
+            bool isCleanSourceApp = GuardDaemon.IsCleanBrowserSourceApp(callerExe, cfg.CleanBrowserSourceApps);
+            bool isGuarded = GuardDaemon.IsGuardedUrl(openUrlArg, cfg.GetEffectiveGuardedDomains());
+
+            if (cfg.RouteOnlyGuardedLinks && !isGuarded && !isCleanSourceApp)
+            {
+                string? regularBrowser = !string.IsNullOrWhiteSpace(cfg.PreferredLinkBrowserPath) && File.Exists(cfg.PreferredLinkBrowserPath)
+                    ? cfg.PreferredLinkBrowserPath
+                    : ConfigStore.FindDefaultBrowserPath();
+                if (ProcessLauncher.LaunchUrlInBrowser(regularBrowser, openUrlArg, envOptions: null, out _))
+                {
+                    Shutdown(0);
+                    return;
+                }
+            }
+
+            InterceptWindow urlWindow = new(openUrlArg, _configStore, callerExe);
             urlWindow.Closed += (_, _) => Shutdown(0);
             urlWindow.Show();
             return;
@@ -279,7 +296,8 @@ public partial class App : System.Windows.Application
         HostsSiteBlocker? hostsSiteBlocker = null;
         if (!isAutomatedScreenshotRun)
         {
-            _siteGuardProxy = new SiteGuardProxy((host, ct) => _daemon!.VerifySiteAccessAsync(host, ct));
+            _siteGuardProxy = new SiteGuardProxy((host, clientProc, ct) =>
+                _daemon!.VerifySiteAccessAsync(host, ct, forceFresh: false, clientProcessName: clientProc));
             _siteGuardProxy.SiteBlocked += OnSiteBlocked;
             _siteGuardProxy.SiteAllowedDetailed += evt => _daemon?.LogSiteAllowed(evt);
             _siteGuardProxy.ActiveTunnelCountChanged += _ => _vpnClickGuard?.SyncHookState();
@@ -346,6 +364,11 @@ public partial class App : System.Windows.Application
         });
         _daemon.VpnPreClickClosedApps += (vpnName, count) => Dispatcher.BeginInvoke(() =>
         {
+            if (_daemon?.ConfigSnapshot.QuietNotifications == true)
+            {
+                return;
+            }
+
             _trayManager.ShowBalloon(
                 "VPN-щит сработал",
                 $"Перед переключением {vpnName} закрыты защищённые приложения ({count}).",
@@ -597,20 +620,23 @@ public partial class App : System.Windows.Application
 
     private void OnSiteAllowedVerified(string domain, string detectedIp)
     {
-        if (_daemon is null || !_daemon.ConfigSnapshot.ShowSiteCheckBanner)
+        if (_daemon is null)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (cfg.QuietNotifications || !cfg.ShowSiteCheckBanner)
         {
             return;
         }
 
         Dispatcher.BeginInvoke(() =>
         {
-            try
+            if (_activeSiteToast is { IsLoaded: true })
             {
-                _activeSiteToast?.Close();
-            }
-            catch
-            {
-                // Ignore if already closing.
+                _activeSiteToast.UpdateNotification(domain, detectedIp);
+                return;
             }
 
             SiteCheckToast toast = new(domain, detectedIp, () =>
@@ -669,31 +695,26 @@ public partial class App : System.Windows.Application
         {
             (int _, string? fgProc, string fgTitle) = WindowsWindowInspector.GetForegroundWindowInfo();
             bool isFgBrowser = !string.IsNullOrWhiteSpace(fgProc) && SiteGuardProxy.IsBrowserProcessName(fgProc);
+            bool fgMatchesClient = string.IsNullOrWhiteSpace(evt.ClientProcessName) ||
+                                   string.Equals(fgProc, evt.ClientProcessName, StringComparison.OrdinalIgnoreCase);
             bool titleMatches = isFgBrowser && SiteGuardProxy.DoesWindowTitleMatchDomain(fgTitle, domainKey);
             bool isNewTab = isFgBrowser && SiteGuardProxy.IsBlankOrNewTabTitle(fgTitle);
 
+            if (!isFgBrowser || !fgMatchesClient || (!titleMatches && !isNewTab))
+            {
+                return;
+            }
+
             if (_activeSiteBlockWindows.Count > 0)
             {
-                if (_activeSiteBlockWindows.TryGetValue(domainKey, out InterceptWindow? existing) && titleMatches)
-                {
-                    if (existing.WindowState == WindowState.Minimized)
-                    {
-                        existing.WindowState = WindowState.Normal;
-                    }
-
-                    existing.Activate();
-                }
-
                 return;
             }
 
-            if (!isFgBrowser || (!titleMatches && !isNewTab))
-            {
-                return;
-            }
-
-            TimeSpan popupCooldown = titleMatches ? TimeSpan.FromSeconds(4) : TimeSpan.FromSeconds(25);
-            if (_lastSitePopupClosedUtc.TryGetValue(domainKey, out DateTime closedAt) &&
+            string popupGroupKey = GuardDaemon.ResolveSiteNotificationGroupKey(domainKey);
+            TimeSpan popupCooldown = evt.IsBrowserPolicyBlock
+                ? TimeSpan.FromSeconds(60)
+                : (titleMatches ? TimeSpan.FromSeconds(20) : TimeSpan.FromSeconds(45));
+            if (_lastSitePopupClosedUtc.TryGetValue(popupGroupKey, out DateTime closedAt) &&
                 DateTime.UtcNow - closedAt < popupCooldown)
             {
                 return;
@@ -701,10 +722,10 @@ public partial class App : System.Windows.Application
 
             InterceptWindow win = new(_daemon, evt, onFinished: () =>
             {
-                _activeSiteBlockWindows.Remove(domainKey);
-                _lastSitePopupClosedUtc[domainKey] = DateTime.UtcNow;
+                _activeSiteBlockWindows.Remove(popupGroupKey);
+                _lastSitePopupClosedUtc[popupGroupKey] = DateTime.UtcNow;
             });
-            _activeSiteBlockWindows[domainKey] = win;
+            _activeSiteBlockWindows[popupGroupKey] = win;
             win.Show();
             win.Activate();
         });
@@ -718,6 +739,11 @@ public partial class App : System.Windows.Application
 
     public void ShowTrayHint(string title, string message)
     {
+        if (_daemon?.ConfigSnapshot.QuietNotifications == true)
+        {
+            return;
+        }
+
         _trayManager?.ShowBalloon(title, message);
     }
 

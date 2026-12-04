@@ -7,6 +7,8 @@ namespace IpGuard.Services;
 
 public sealed class ConfigStore
 {
+    public static readonly string[] DefaultCleanBrowserSourceApps = ["Claude.exe", "ChatGPT.exe", "Codex.exe"];
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -49,6 +51,7 @@ public sealed class ConfigStore
                         parsed.VpnClients ??= [];
                         parsed.GuardedDomains ??= [];
                         parsed.SiteFolders ??= [];
+                        parsed.CleanBrowserSourceApps ??= [];
                         parsed.VpnActionDelaySeconds = Math.Clamp(parsed.VpnActionDelaySeconds, 0, 15);
                         if (!json.Contains("\"VpnClients\"", StringComparison.OrdinalIgnoreCase) && parsed.VpnClients.Count == 0)
                         {
@@ -84,6 +87,34 @@ public sealed class ConfigStore
                         if (string.IsNullOrWhiteSpace(parsed.PreferredLinkBrowserPath))
                         {
                             parsed.PreferredLinkBrowserPath = FindDefaultBrowserPath();
+                        }
+                        if (!json.Contains("\"UseIsolatedProfileForProtectedSites\"", StringComparison.OrdinalIgnoreCase))
+                        {
+                            parsed.UseIsolatedProfileForProtectedSites = true;
+                        }
+                        if (!json.Contains("\"RouteOnlyGuardedLinks\"", StringComparison.OrdinalIgnoreCase))
+                        {
+                            parsed.RouteOnlyGuardedLinks = true;
+                        }
+                        if (!json.Contains("\"BlockProtectedSitesInYandexBrowser\"", StringComparison.OrdinalIgnoreCase))
+                        {
+                            parsed.BlockProtectedSitesInYandexBrowser = true;
+                        }
+                        if (!json.Contains("\"CleanBrowserSourceApps\"", StringComparison.OrdinalIgnoreCase) &&
+                            parsed.CleanBrowserSourceApps.Count == 0)
+                        {
+                            parsed.CleanBrowserSourceApps.AddRange(DefaultCleanBrowserSourceApps);
+                        }
+                        if (!json.Contains("\"BlockInYandexBrowser\"", StringComparison.OrdinalIgnoreCase))
+                        {
+                            foreach (SiteFolder folder in parsed.SiteFolders)
+                            {
+                                folder.BlockInYandexBrowser = string.Equals(folder.BuiltInPackId, "claude", StringComparison.OrdinalIgnoreCase);
+                            }
+                        }
+                        if (string.IsNullOrWhiteSpace(parsed.ProtectedSitesBrowserPath))
+                        {
+                            parsed.ProtectedSitesBrowserPath = FindDefaultCleanAiBrowserPath();
                         }
                         return parsed;
                     }
@@ -152,7 +183,9 @@ public sealed class ConfigStore
         }
 
         config.VpnClients.AddRange(FindDefaultVpnClients());
+        config.CleanBrowserSourceApps.AddRange(DefaultCleanBrowserSourceApps);
         config.PreferredLinkBrowserPath = FindDefaultBrowserPath();
+        config.ProtectedSitesBrowserPath = FindDefaultCleanAiBrowserPath();
 
         SiteDomainPack claudePack = SiteGuardProxy.BuiltInPacks[0];
         config.SiteFolders.Add(new SiteFolder
@@ -160,6 +193,7 @@ public sealed class ConfigStore
             Name = claudePack.Label,
             BuiltInPackId = claudePack.Id,
             Enabled = true,
+            BlockInYandexBrowser = true,
             Domains = [.. claudePack.Domains]
         });
         config.SyncFlatGuardedDomainsFromFolders();
@@ -254,6 +288,7 @@ public sealed class ConfigStore
                 Name = pack.Label,
                 BuiltInPackId = pack.Id,
                 Enabled = true,
+                BlockInYandexBrowser = string.Equals(pack.Id, "claude", StringComparison.OrdinalIgnoreCase),
                 Domains = matched
             });
         }
@@ -274,6 +309,34 @@ public sealed class ConfigStore
 
     public static string? FindDefaultBrowserPath() =>
         AppCatalog.DiscoverInstalledBrowsers().FirstOrDefault()?.ExePath;
+
+    public static string? FindDefaultCleanAiBrowserPath()
+    {
+        IReadOnlyList<InstalledBrowserInfo> installed = AppCatalog.DiscoverInstalledBrowsers();
+        string[] preferredOrder =
+        [
+            "chrome.exe",
+            "msedge.exe",
+            "brave.exe",
+            "firefox.exe",
+            "vivaldi.exe",
+            "opera.exe"
+        ];
+
+        foreach (string targetExe in preferredOrder)
+        {
+            InstalledBrowserInfo? match = installed.FirstOrDefault(b =>
+                string.Equals(Path.GetFileName(b.ExePath), targetExe, StringComparison.OrdinalIgnoreCase));
+            if (match is not null)
+            {
+                return match.ExePath;
+            }
+        }
+
+        InstalledBrowserInfo? nonYandex = installed.FirstOrDefault(b =>
+            !ProcessLauncher.IsYandexBrowserExe(b.ExePath));
+        return nonYandex?.ExePath;
+    }
 
     public static List<VpnClientApp> FindDefaultVpnClients()
     {

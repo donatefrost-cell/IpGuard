@@ -98,4 +98,26 @@ public sealed class FirewallManagerTests
         Assert.Throws<InvalidOperationException>(() => fw.BlockApp(app));
         Assert.Throws<InvalidOperationException>(() => fw.ApplyIsolationRules(app));
     }
+
+    [Fact]
+    public void HasNonVpnRoutableIpv6_DistinguishesLinkLocalFromRoutableAddresses()
+    {
+        Assert.False(WindowsFirewallManager.HasNonVpnRoutableIpv6([
+            IPAddress.Loopback,
+            IPAddress.IPv6Loopback,
+            IPAddress.Parse("192.168.1.25"),
+            IPAddress.Parse("fe80::acd2:c2d8:66bf:7b62%9"),
+            IPAddress.Parse("ff02::1"),
+            IPAddress.Parse("::ffff:192.168.1.25")
+        ]));
+
+        Assert.True(WindowsFirewallManager.HasNonVpnRoutableIpv6([
+            IPAddress.Parse("fe80::1"),
+            IPAddress.Parse("2001:db8::10")
+        ]));
+
+        Assert.True(WindowsFirewallManager.HasNonVpnRoutableIpv6([
+            IPAddress.Parse("fd00:abcd::1")
+        ]));
+    }
 }

@@ -30,7 +30,7 @@
                        FontWeight="Bold"
                        Foreground="{StaticResource TextPrimaryBrush}"/>
             <TextBlock x:Name="HeaderSubtitleText"
-                       Text="Можно выбрать Claude, браузер с аккаунтом Claude, Telegram или любой .exe файл."
+                       Text="Отметьте одно или несколько приложений (Claude, браузеры, Telegram) или выберите .exe файлы."
                        Foreground="{StaticResource TextSecondaryBrush}"
                        TextWrapping="Wrap"
                        Margin="0,4,0,0"/>
@@ -119,6 +119,7 @@
                          BorderThickness="0"
                          Padding="2,2,4,2"
                          Foreground="{StaticResource TextPrimaryBrush}"
+                         VirtualizingPanel.ScrollUnit="Pixel"
                          ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                          MouseDoubleClick="AppsList_MouseDoubleClick">
                     <ListBox.ItemContainerStyle>
@@ -141,10 +142,10 @@
                                             <Trigger Property="IsMouseOver" Value="True">
                                                 <Setter TargetName="ItemBd" Property="Background" Value="#1A202E"/>
                                             </Trigger>
-                                            <Trigger Property="IsSelected" Value="True">
+                                            <DataTrigger Binding="{Binding IsSelected}" Value="True">
                                                 <Setter TargetName="ItemBd" Property="Background" Value="#122B24"/>
                                                 <Setter TargetName="ItemBd" Property="BorderBrush" Value="#10B981"/>
-                                            </Trigger>
+                                            </DataTrigger>
                                         </ControlTemplate.Triggers>
                                     </ControlTemplate>
                                 </Setter.Value>
@@ -153,14 +154,59 @@
                     </ListBox.ItemContainerStyle>
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <Grid>
+                            <Grid Opacity="{Binding RowOpacity}"
+                                  Background="Transparent"
+                                  MouseLeftButtonUp="CandidateRow_MouseLeftButtonUp">
                                 <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="Auto"/>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
 
-                                <Border Grid.Column="0"
+                                <CheckBox Grid.Column="0"
+                                          IsChecked="{Binding IsSelected, Mode=TwoWay}"
+                                          IsEnabled="{Binding IsSelectable}"
+                                          VerticalAlignment="Center"
+                                          Margin="0,0,10,0"
+                                          Cursor="Hand"
+                                          Click="CandidateCheckBox_Click">
+                                    <CheckBox.Template>
+                                        <ControlTemplate TargetType="CheckBox">
+                                            <Border x:Name="Box"
+                                                    Width="18"
+                                                    Height="18"
+                                                    CornerRadius="5"
+                                                    Background="#0E111A"
+                                                    BorderBrush="#334155"
+                                                    BorderThickness="1.5">
+                                                <Path x:Name="CheckMark"
+                                                      Data="M3.5,8.5 L7,12 L13.5,4.5"
+                                                      Stroke="#042016"
+                                                      StrokeThickness="2.2"
+                                                      StrokeStartLineCap="Round"
+                                                      StrokeEndLineCap="Round"
+                                                      StrokeLineJoin="Round"
+                                                      Visibility="Collapsed"/>
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsChecked" Value="True">
+                                                    <Setter TargetName="Box" Property="Background" Value="#10B981"/>
+                                                    <Setter TargetName="Box" Property="BorderBrush" Value="#10B981"/>
+                                                    <Setter TargetName="CheckMark" Property="Visibility" Value="Visible"/>
+                                                </Trigger>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="Box" Property="BorderBrush" Value="#10B981"/>
+                                                </Trigger>
+                                                <Trigger Property="IsEnabled" Value="False">
+                                                    <Setter TargetName="Box" Property="Opacity" Value="0.35"/>
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </CheckBox.Template>
+                                </CheckBox>
+
+                                <Border Grid.Column="1"
                                         Width="38"
                                         Height="38"
                                         CornerRadius="9"
@@ -178,7 +224,7 @@
                                            VerticalAlignment="Center"/>
                                 </Border>
 
-                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                                <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="0,0,10,0">
                                     <TextBlock Text="{Binding DisplayName}"
                                                Foreground="{StaticResource TextPrimaryBrush}"
                                                FontWeight="SemiBold"
@@ -190,7 +236,7 @@
                                                Margin="0,2,0,0"/>
                                 </StackPanel>
 
-                                <Border Grid.Column="2"
+                                <Border Grid.Column="3"
                                         Background="#1A202E"
                                         BorderBrush="#262F42"
                                         BorderThickness="1"
@@ -218,6 +264,12 @@
                        VerticalAlignment="Center"
                        TextWrapping="Wrap"/>
             <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Button x:Name="ClearSelectionButton"
+                        Content="Снять выбор"
+                        Style="{StaticResource GhostButton}"
+                        Visibility="Collapsed"
+                        Click="ClearSelection_Click"
+                        Margin="0,0,10,0"/>
                 <Button Content="Отмена"
                         Style="{StaticResource SecondaryButton}"
                         Click="Cancel_Click"

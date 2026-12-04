@@ -17,7 +17,8 @@ public sealed record SiteAccessDecision(
     string? MatchedDomain,
     string? DetectedIp,
     IReadOnlyList<string> ExpectedIps,
-    string? Reason);
+    string? Reason,
+    bool IsBrowserPolicyBlock = false);
 
 public sealed record SiteBlockEvent(
     string Host,
@@ -26,7 +27,8 @@ public sealed record SiteBlockEvent(
     IReadOnlyList<string> ExpectedIps,
     string Reason,
     int ClientPid = 0,
-    string? ClientProcessName = null);
+    string? ClientProcessName = null,
+    bool IsBrowserPolicyBlock = false);
 
 public sealed record SiteAllowEvent(
     string Host,
@@ -279,7 +281,7 @@ public sealed partial class SiteGuardProxy : IDisposable
 
     private static readonly TimeSpan SlowRequestThinkingTimeout = TimeSpan.FromSeconds(180);
 
-    private readonly Func<string, CancellationToken, Task<SiteAccessDecision>> _verifyAccessAsync;
+    private readonly Func<string, string?, CancellationToken, Task<SiteAccessDecision>> _verifyAccessWithProcessAsync;
     private readonly ISystemProxyBackend _backend;
     private readonly int _preferredPort;
     private readonly Func<string, int, CancellationToken, Task<Stream>>? _outboundStreamFactory;
@@ -327,8 +329,31 @@ public sealed partial class SiteGuardProxy : IDisposable
         TimeSpan? reverifyIdleThreshold = null,
         Func<int, (int Pid, string? ProcessName)>? clientProcessResolver = null,
         Func<DateTime>? utcNow = null)
+        : this(
+            (host, _, ct) => verifyAccessAsync(host, ct),
+            backend,
+            preferredPort,
+            outboundStreamFactory,
+            idleTunnelTimeout,
+            webSocketIdleTimeout,
+            reverifyIdleThreshold,
+            clientProcessResolver,
+            utcNow)
     {
-        _verifyAccessAsync = verifyAccessAsync ?? throw new ArgumentNullException(nameof(verifyAccessAsync));
+    }
+
+    public SiteGuardProxy(
+        Func<string, string?, CancellationToken, Task<SiteAccessDecision>> verifyAccessWithProcessAsync,
+        ISystemProxyBackend? backend = null,
+        int preferredPort = DefaultPreferredPort,
+        Func<string, int, CancellationToken, Task<Stream>>? outboundStreamFactory = null,
+        TimeSpan? idleTunnelTimeout = null,
+        TimeSpan? webSocketIdleTimeout = null,
+        TimeSpan? reverifyIdleThreshold = null,
+        Func<int, (int Pid, string? ProcessName)>? clientProcessResolver = null,
+        Func<DateTime>? utcNow = null)
+    {
+        _verifyAccessWithProcessAsync = verifyAccessWithProcessAsync ?? throw new ArgumentNullException(nameof(verifyAccessWithProcessAsync));
         _backend = backend ?? new WindowsSystemProxyBackend();
         _preferredPort = preferredPort;
         _outboundStreamFactory = outboundStreamFactory;
@@ -609,7 +634,7 @@ public sealed partial class SiteGuardProxy : IDisposable
 
         StringBuilder sb = new();
         sb.AppendLine("function FindProxyForURL(url, host) {");
-        sb.AppendLine("  var h = (host || \"\").toLowerCase();");
+        sb.AppendLine("  var h = (host || \"\").toLowerCase().replace(/\\.+$/, \"\");");
         sb.AppendLine("  if (h === \"127.0.0.1\" || h === \"::1\" || h === \"localhost\" ||");
         sb.AppendLine("      h === \"api.ipify.org\" || h === \"api4.ipify.org\" ||");
         sb.AppendLine("      h === \"icanhazip.com\" || h === \"ipv4.icanhazip.com\" ||");
@@ -949,7 +974,7 @@ public sealed partial class SiteGuardProxy : IDisposable
             "HTTP/1.1 200 OK\r\n" +
             "Content-Type: application/x-ns-proxy-autoconfig\r\n" +
             $"Content-Length: {bodyBytes.Length}\r\n" +
-            "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
+            "Cache-Control: private, max-age=300\r\n" +
             "Connection: close\r\n\r\n";
 
         await clientStream.WriteAsync(Encoding.ASCII.GetBytes(header), ct).ConfigureAwait(false);
@@ -978,7 +1003,7 @@ public sealed partial class SiteGuardProxy : IDisposable
 
         (int clientPid, string? clientProcessName) = ResolveClientProcess(clientLocalPort);
 
-        SiteAccessDecision decision = await _verifyAccessAsync(host, ct).ConfigureAwait(false);
+        SiteAccessDecision decision = await _verifyAccessWithProcessAsync(host, clientProcessName, ct).ConfigureAwait(false);
         if (!decision.Allowed)
         {
             RaiseSiteBlocked(host, decision, clientPid, clientProcessName);
@@ -1057,7 +1082,7 @@ public sealed partial class SiteGuardProxy : IDisposable
 
         (int clientPid, string? clientProcessName) = ResolveClientProcess(clientLocalPort);
 
-        SiteAccessDecision decision = await _verifyAccessAsync(uri.Host, ct).ConfigureAwait(false);
+        SiteAccessDecision decision = await _verifyAccessWithProcessAsync(uri.Host, clientProcessName, ct).ConfigureAwait(false);
         if (!decision.Allowed)
         {
             RaiseSiteBlocked(uri.Host, decision, clientPid, clientProcessName);
@@ -1264,7 +1289,10 @@ public sealed partial class SiteGuardProxy : IDisposable
 
                             if (allowReverify && !awaitingServerReply && (nowTicks - lastVerified) >= _reverifyIdleThreshold.Ticks)
                             {
-                                SiteAccessDecision recheck = await _verifyAccessAsync(tunnelState.Host, tunnelCts.Token).ConfigureAwait(false);
+                                SiteAccessDecision recheck = await _verifyAccessWithProcessAsync(
+                                    tunnelState.Host,
+                                    tunnelState.ClientProcessName,
+                                    tunnelCts.Token).ConfigureAwait(false);
                                 if (!recheck.Allowed)
                                 {
                                     RaiseSiteBlocked(tunnelState.Host, recheck, tunnelState.ClientPid, tunnelState.ClientProcessName);
@@ -1395,7 +1423,8 @@ public sealed partial class SiteGuardProxy : IDisposable
             decision.ExpectedIps,
             decision.Reason ?? "Текущий IP не совпадает с разрешённым.",
             clientPid,
-            clientProcessName));
+            clientProcessName,
+            decision.IsBrowserPolicyBlock));
     }
 
     private void RaiseSiteAllowed(
@@ -1454,16 +1483,27 @@ public sealed partial class SiteGuardProxy : IDisposable
 
             lock (TcpTableCacheLock)
             {
-                bool stale = (nowTicks - _cachedTcpMapTicks) > TimeSpan.FromMilliseconds(50).Ticks;
-                bool missingCanRefresh = !_cachedTcpMap.ContainsKey((clientLocalPort, proxyListenPort)) &&
-                                         (nowTicks - _cachedTcpMapTicks) >= TimeSpan.FromMilliseconds(10).Ticks;
-                if (stale || missingCanRefresh)
+                bool hasCachedHit = _cachedTcpMap.TryGetValue((clientLocalPort, proxyListenPort), out foundPid);
+                bool fresh = (nowTicks - _cachedTcpMapTicks) <= TimeSpan.FromMilliseconds(50).Ticks;
+                if (!hasCachedHit || !fresh)
                 {
                     _cachedTcpMap = CaptureLoopbackTcpMap();
                     _cachedTcpMapTicks = nowTicks;
+                    _cachedTcpMap.TryGetValue((clientLocalPort, proxyListenPort), out foundPid);
                 }
+            }
 
-                _cachedTcpMap.TryGetValue((clientLocalPort, proxyListenPort), out foundPid);
+            if (foundPid <= 0)
+            {
+                Thread.Sleep(5);
+                long retryTicks = DateTime.UtcNow.Ticks;
+                lock (TcpTableCacheLock)
+                {
+                    _cachedTcpMap = CaptureLoopbackTcpMap();
+                    _cachedTcpMapTicks = retryTicks;
+                    _cachedTcpMap.TryGetValue((clientLocalPort, proxyListenPort), out foundPid);
+                }
+                nowTicks = retryTicks;
             }
 
             if (foundPid <= 0)
@@ -1482,11 +1522,18 @@ public sealed partial class SiteGuardProxy : IDisposable
     private static Dictionary<(int LocalPort, int RemotePort), int> CaptureLoopbackTcpMap()
     {
         Dictionary<(int LocalPort, int RemotePort), int> map = new();
+        CaptureLoopbackTcp4Map(map);
+        CaptureLoopbackTcp6Map(map);
+        return map;
+    }
+
+    private static void CaptureLoopbackTcp4Map(Dictionary<(int LocalPort, int RemotePort), int> map)
+    {
         int size = 0;
         _ = GetExtendedTcpTable(nint.Zero, ref size, false, AfInet, TcpTableOwnerPidConnections, 0);
         if (size <= 0)
         {
-            return map;
+            return;
         }
 
         nint buffer = Marshal.AllocHGlobal(size);
@@ -1502,7 +1549,7 @@ public sealed partial class SiteGuardProxy : IDisposable
 
             if (res != 0)
             {
-                return map;
+                return;
             }
 
             int numEntries = Marshal.ReadInt32(buffer);
@@ -1527,8 +1574,57 @@ public sealed partial class SiteGuardProxy : IDisposable
         {
             Marshal.FreeHGlobal(buffer);
         }
+    }
 
-        return map;
+    private static void CaptureLoopbackTcp6Map(Dictionary<(int LocalPort, int RemotePort), int> map)
+    {
+        int size = 0;
+        _ = GetExtendedTcpTable(nint.Zero, ref size, false, AfInet6, TcpTableOwnerPidConnections, 0);
+        if (size <= 0)
+        {
+            return;
+        }
+
+        nint buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            uint res = GetExtendedTcpTable(buffer, ref size, false, AfInet6, TcpTableOwnerPidConnections, 0);
+            if (res == ErrorInsufficientBuffer && size > 0)
+            {
+                Marshal.FreeHGlobal(buffer);
+                buffer = Marshal.AllocHGlobal(size);
+                res = GetExtendedTcpTable(buffer, ref size, false, AfInet6, TcpTableOwnerPidConnections, 0);
+            }
+
+            if (res != 0)
+            {
+                return;
+            }
+
+            int numEntries = Marshal.ReadInt32(buffer);
+            int rowSize = Marshal.SizeOf<MibTcp6RowOwnerPid>();
+            nint rowPtr = buffer + sizeof(int);
+            uint loopbackW3 = BitConverter.ToUInt32(IPAddress.IPv6Loopback.GetAddressBytes(), 12);
+
+            for (int i = 0; i < numEntries; i++)
+            {
+                MibTcp6RowOwnerPid row = Marshal.PtrToStructure<MibTcp6RowOwnerPid>(rowPtr);
+                rowPtr += rowSize;
+
+                bool localLoopback = row.LocalAddr0 == 0 && row.LocalAddr1 == 0 && row.LocalAddr2 == 0 && row.LocalAddr3 == loopbackW3;
+                bool remoteLoopback = row.RemoteAddr0 == 0 && row.RemoteAddr1 == 0 && row.RemoteAddr2 == 0 && row.RemoteAddr3 == loopbackW3;
+                if (localLoopback && remoteLoopback && row.dwOwningPid > 0)
+                {
+                    int localPort = (ushort)IPAddress.NetworkToHostOrder((short)(ushort)row.dwLocalPort);
+                    int remotePort = (ushort)IPAddress.NetworkToHostOrder((short)(ushort)row.dwRemotePort);
+                    map[(localPort, remotePort)] = (int)row.dwOwningPid;
+                }
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
     }
 
     private static string? ResolvePidProcessNameCached(int pid, long nowTicks)
@@ -1563,6 +1659,7 @@ public sealed partial class SiteGuardProxy : IDisposable
     }
 
     private const int AfInet = 2;
+    private const int AfInet6 = 23;
     private const int TcpTableOwnerPidConnections = 4;
     private const uint ErrorInsufficientBuffer = 122;
 
@@ -1574,6 +1671,25 @@ public sealed partial class SiteGuardProxy : IDisposable
         public uint dwLocalPort;
         public uint dwRemoteAddr;
         public uint dwRemotePort;
+        public uint dwOwningPid;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MibTcp6RowOwnerPid
+    {
+        public uint LocalAddr0;
+        public uint LocalAddr1;
+        public uint LocalAddr2;
+        public uint LocalAddr3;
+        public uint dwLocalScopeId;
+        public uint dwLocalPort;
+        public uint RemoteAddr0;
+        public uint RemoteAddr1;
+        public uint RemoteAddr2;
+        public uint RemoteAddr3;
+        public uint dwRemoteScopeId;
+        public uint dwRemotePort;
+        public uint dwState;
         public uint dwOwningPid;
     }
 

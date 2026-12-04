@@ -12,7 +12,8 @@ public static class CleanupGuardian
     public static void CleanupNetworkLocks(
         ConfigStore? configStore = null,
         IHostsFileBackend? hostsBackend = null,
-        ISystemProxyBackend? proxyBackend = null)
+        ISystemProxyBackend? proxyBackend = null,
+        ISystemGeoBackend? geoBackend = null)
     {
         try
         {
@@ -29,12 +30,32 @@ public static class CleanupGuardian
             if (File.Exists(store.FilePath))
             {
                 GuardConfig cfg = store.LoadOrCreateDefault();
+                bool changed = false;
+
                 bool ownedPac = cfg.OwnedAutoConfigUrl;
                 string? prevPac = cfg.PreviousAutoConfigUrl;
                 if (SiteGuardProxy.CleanupOwnedSystemPac(ref ownedPac, ref prevPac, proxyBackend))
                 {
                     cfg.OwnedAutoConfigUrl = ownedPac;
                     cfg.PreviousAutoConfigUrl = prevPac;
+                    changed = true;
+                }
+
+                if (!string.IsNullOrWhiteSpace(cfg.OriginalWindowsTimezoneId) ||
+                    !string.IsNullOrWhiteSpace(cfg.OriginalWindowsGeoId))
+                {
+                    string? origTz = cfg.OriginalWindowsTimezoneId;
+                    string? origGeo = cfg.OriginalWindowsGeoId;
+                    if (new SystemGeoShield(geoBackend).ApplyOsGeoSync(false, null, ref origTz, ref origGeo))
+                    {
+                        cfg.OriginalWindowsTimezoneId = origTz;
+                        cfg.OriginalWindowsGeoId = origGeo;
+                        changed = true;
+                    }
+                }
+
+                if (changed)
+                {
                     store.Save(cfg);
                 }
 

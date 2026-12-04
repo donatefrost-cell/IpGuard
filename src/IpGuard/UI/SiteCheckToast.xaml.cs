@@ -44,6 +44,13 @@ public partial class SiteCheckToast : Window
         };
     }
 
+    public void UpdateNotification(string domain, string detectedIp)
+    {
+        ToastDetailText.Text = $"{domain} • IP {detectedIp} подтверждён";
+        _closeTimer.Stop();
+        _closeTimer.Start();
+    }
+
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);

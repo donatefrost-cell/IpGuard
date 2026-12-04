@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -9,8 +10,10 @@ namespace IpGuard.UI;
 
 public partial class AddAppDialog : Window
 {
-    public sealed class AppCandidateItem
+    public sealed class AppCandidateItem : INotifyPropertyChanged
     {
+        private bool _isSelected;
+
         public GuardedApp? App { get; init; }
         public VpnClientApp? VpnClient { get; init; }
         public required bool AlreadyAdded { get; init; }
@@ -20,14 +23,36 @@ public partial class AddAppDialog : Window
         public string ExecutablePath => App?.ExecutablePath ?? VpnClient?.ExecutablePath ?? string.Empty;
         public string Subtitle => string.IsNullOrWhiteSpace(ExecutablePath) ? ExeName : $"{ExeName} • {ExecutablePath}";
         public string Badge => AlreadyAdded ? "Уже добавлено" : (VpnClient is not null ? "VPN-клиент" : (App?.IsMsix == true ? "Store / MSIX" : "Win32"));
+        public bool IsSelectable => !AlreadyAdded;
+        public double RowOpacity => AlreadyAdded ? 0.58 : 1.0;
+
+        public bool IsSelected
+        {
+            get => _isSelected;
+            set
+            {
+                bool effective = !AlreadyAdded && value;
+                if (_isSelected == effective)
+                {
+                    return;
+                }
+
+                _isSelected = effective;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsSelected)));
+            }
+        }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
     }
 
     private readonly bool _isVpnPickerMode;
     private readonly HashSet<string> _existingExes;
     private List<AppCandidateItem> _allItems = [];
 
-    public GuardedApp? SelectedApp { get; private set; }
-    public VpnClientApp? SelectedVpnClient { get; private set; }
+    public IReadOnlyList<GuardedApp> SelectedApps { get; private set; } = [];
+    public IReadOnlyList<VpnClientApp> SelectedVpnClients { get; private set; } = [];
+    public GuardedApp? SelectedApp => SelectedApps.Count > 0 ? SelectedApps[0] : null;
+    public VpnClientApp? SelectedVpnClient => SelectedVpnClients.Count > 0 ? SelectedVpnClients[0] : null;
 
     public AddAppDialog(IEnumerable<GuardedApp> existingApps)
     {
@@ -91,6 +116,7 @@ public partial class AddAppDialog : Window
         _allItems = items;
         LoadingText.Visibility = Visibility.Collapsed;
         ApplyFilter();
+        UpdateSelectionUi();
 
         string? screenshotPath = Environment.GetEnvironmentVariable("IPGUARD_ADD_DIALOG_SCREENSHOT_PATH");
         if (!string.IsNullOrWhiteSpace(screenshotPath))
@@ -153,125 +179,262 @@ public partial class AddAppDialog : Window
     {
         Microsoft.Win32.OpenFileDialog dialog = new()
         {
-            Title = _isVpnPickerMode ? "Выберите исполняемый файл VPN-клиента (.exe)" : "Выберите исполняемый файл приложения (.exe)",
+            Title = _isVpnPickerMode ? "Выберите файлы VPN-клиента (.exe)" : "Выберите файлы приложений (.exe)",
             Filter = "Приложения (*.exe)|*.exe",
-            CheckFileExists = true
+            CheckFileExists = true,
+            Multiselect = true
         };
 
-        if (dialog.ShowDialog(this) != true)
+        if (dialog.ShowDialog(this) != true || dialog.FileNames.Length == 0)
         {
             return;
         }
 
-        string path = dialog.FileName;
-        string exeName = Path.GetFileName(path);
+        List<GuardedApp> apps = [];
+        List<VpnClientApp> vpns = [];
+        HashSet<string> batchExes = new(StringComparer.OrdinalIgnoreCase);
+        string? skippedMessage = null;
 
-        if (_isVpnPickerMode)
+        foreach (string path in dialog.FileNames)
         {
-            if (string.Equals(exeName, "IpGuard.exe", StringComparison.OrdinalIgnoreCase))
+            string exeName = Path.GetFileName(path);
+            if (_isVpnPickerMode)
             {
-                ErrorText.Text = "Нельзя привязать IpGuard.exe к самому себе.";
-                return;
+                if (string.Equals(exeName, "IpGuard.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    skippedMessage ??= "Нельзя привязать IpGuard.exe к самому себе.";
+                    continue;
+                }
+            }
+            else if (IfeoManager.IsProtectedSystemExe(exeName))
+            {
+                skippedMessage ??= $"Процесс {exeName} защищён: системные программы и VPN-клиенты добавлять нельзя.";
+                continue;
+            }
+
+            if (_existingExes.Contains(exeName) || !batchExes.Add(exeName))
+            {
+                skippedMessage ??= $"Приложение {exeName} уже добавлено в список.";
+                continue;
+            }
+
+            if (_isVpnPickerMode)
+            {
+                vpns.Add(new VpnClientApp
+                {
+                    Id = Guid.NewGuid().ToString("N"),
+                    DisplayName = Path.GetFileNameWithoutExtension(path),
+                    ExeName = exeName,
+                    ExecutablePath = path,
+                    Enabled = true
+                });
+            }
+            else
+            {
+                apps.Add(new GuardedApp
+                {
+                    Id = Guid.NewGuid().ToString("N"),
+                    DisplayName = Path.GetFileNameWithoutExtension(path),
+                    ExeName = exeName,
+                    ExecutablePath = path,
+                    Enabled = true
+                });
             }
         }
-        else if (IfeoManager.IsProtectedSystemExe(exeName))
-        {
-            ErrorText.Text = $"Процесс {exeName} защищён: системные программы и AmneziaVPN добавлять нельзя.";
-            return;
-        }
-
-        if (_existingExes.Contains(exeName))
-        {
-            ErrorText.Text = $"Приложение {exeName} уже добавлено в список.";
-            return;
-        }
 
         if (_isVpnPickerMode)
         {
-            SelectedVpnClient = new VpnClientApp
+            if (vpns.Count == 0)
             {
-                Id = Guid.NewGuid().ToString("N"),
-                DisplayName = Path.GetFileNameWithoutExtension(path),
-                ExeName = exeName,
-                ExecutablePath = path,
-                Enabled = true
-            };
-        }
-        else
-        {
-            SelectedApp = new GuardedApp
-            {
-                Id = Guid.NewGuid().ToString("N"),
-                DisplayName = Path.GetFileNameWithoutExtension(path),
-                ExeName = exeName,
-                ExecutablePath = path,
-                Enabled = true
-            };
+                ErrorText.Text = skippedMessage ?? "Не выбрано ни одного подходящего VPN-клиента.";
+                return;
+            }
+
+            SelectedVpnClients = vpns;
+            DialogResult = true;
+            return;
         }
 
+        if (apps.Count == 0)
+        {
+            ErrorText.Text = skippedMessage ?? "Не выбрано ни одного подходящего приложения.";
+            return;
+        }
+
+        SelectedApps = apps;
         DialogResult = true;
     }
 
-    private void AppsList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    private void CandidateCheckBox_Click(object sender, RoutedEventArgs e)
     {
-        AddSelectedCandidate();
+        ErrorText.Text = string.Empty;
+        UpdateSelectionUi();
     }
 
-    private void Add_Click(object sender, RoutedEventArgs e)
+    private void CandidateRow_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
-        AddSelectedCandidate();
-    }
-
-    private void AddSelectedCandidate()
-    {
-        if (AppsList.SelectedItem is not AppCandidateItem item)
+        if (IsInsideCheckBox(e.OriginalSource as DependencyObject))
         {
-            ErrorText.Text = "Выберите приложение из списка или через «Выбрать .exe...».";
             return;
         }
 
-        if (item.AlreadyAdded)
+        if ((sender as FrameworkElement)?.DataContext is not AppCandidateItem item)
+        {
+            return;
+        }
+
+        if (!item.IsSelectable)
         {
             ErrorText.Text = $"{item.DisplayName} уже есть в списке.";
             return;
         }
 
+        item.IsSelected = !item.IsSelected;
+        ErrorText.Text = string.Empty;
+        UpdateSelectionUi();
+    }
+
+    private void ClearSelection_Click(object sender, RoutedEventArgs e)
+    {
+        foreach (AppCandidateItem item in _allItems)
+        {
+            item.IsSelected = false;
+        }
+
+        ErrorText.Text = string.Empty;
+        UpdateSelectionUi();
+    }
+
+    private void UpdateSelectionUi()
+    {
+        int count = _allItems.Count(i => i.IsSelected && !i.AlreadyAdded);
+        if (count > 0)
+        {
+            AddButton.Content = _isVpnPickerMode ? $"Добавить VPN ({count})" : $"Добавить выбранные ({count})";
+            ClearSelectionButton.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            AddButton.Content = _isVpnPickerMode ? "Добавить VPN" : "Добавить под защиту";
+            ClearSelectionButton.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private static bool IsInsideCheckBox(DependencyObject? source)
+    {
+        DependencyObject? current = source;
+        while (current is not null)
+        {
+            if (current is System.Windows.Controls.CheckBox)
+            {
+                return true;
+            }
+
+            current = VisualTreeHelper.GetParent(current);
+        }
+
+        return false;
+    }
+
+    private void AppsList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        int checkedCount = _allItems.Count(i => i.IsSelected && !i.AlreadyAdded);
+        if (checkedCount == 0 && AppsList.SelectedItem is AppCandidateItem clicked && clicked.IsSelectable)
+        {
+            clicked.IsSelected = true;
+            UpdateSelectionUi();
+            AddSelectedCandidates();
+        }
+    }
+
+    private void Add_Click(object sender, RoutedEventArgs e)
+    {
+        AddSelectedCandidates();
+    }
+
+    private void AddSelectedCandidates()
+    {
+        List<AppCandidateItem> checkedItems = _allItems
+            .Where(i => i.IsSelected && !i.AlreadyAdded)
+            .ToList();
+
+        if (checkedItems.Count == 0 && AppsList.SelectedItem is AppCandidateItem focused)
+        {
+            if (focused.AlreadyAdded)
+            {
+                ErrorText.Text = $"{focused.DisplayName} уже есть в списке.";
+                return;
+            }
+
+            checkedItems.Add(focused);
+        }
+
+        if (checkedItems.Count == 0)
+        {
+            ErrorText.Text = "Отметьте хотя бы одно приложение или выберите файлы через «Выбрать .exe...».";
+            return;
+        }
+
         if (_isVpnPickerMode)
         {
-            if (item.VpnClient is null || string.Equals(item.ExeName, "IpGuard.exe", StringComparison.OrdinalIgnoreCase))
+            List<VpnClientApp> vpns = [];
+            foreach (AppCandidateItem item in checkedItems)
+            {
+                if (item.VpnClient is null || string.Equals(item.ExeName, "IpGuard.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                vpns.Add(new VpnClientApp
+                {
+                    Id = Guid.NewGuid().ToString("N"),
+                    DisplayName = item.VpnClient.DisplayName,
+                    ExeName = item.VpnClient.ExeName,
+                    ExecutablePath = item.VpnClient.ExecutablePath,
+                    Enabled = true
+                });
+            }
+
+            if (vpns.Count == 0)
             {
                 ErrorText.Text = "Недопустимый VPN-клиент.";
                 return;
             }
 
-            SelectedVpnClient = new VpnClientApp
-            {
-                Id = Guid.NewGuid().ToString("N"),
-                DisplayName = item.VpnClient.DisplayName,
-                ExeName = item.VpnClient.ExeName,
-                ExecutablePath = item.VpnClient.ExecutablePath,
-                Enabled = true
-            };
+            SelectedVpnClients = vpns;
             DialogResult = true;
             return;
         }
 
-        if (item.App is null || IfeoManager.IsProtectedSystemExe(item.App.ExeName))
+        List<GuardedApp> apps = [];
+        string? skippedMsg = null;
+        foreach (AppCandidateItem item in checkedItems)
         {
-            ErrorText.Text = $"Процесс {item.ExeName} является системным и не может быть добавлен.";
+            if (item.App is null || IfeoManager.IsProtectedSystemExe(item.App.ExeName))
+            {
+                skippedMsg ??= $"Процесс {item.ExeName} является системным и не может быть добавлен.";
+                continue;
+            }
+
+            apps.Add(new GuardedApp
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                DisplayName = item.App.DisplayName,
+                ExeName = item.App.ExeName,
+                ExecutablePath = item.App.ExecutablePath,
+                Aumid = item.App.Aumid,
+                IconPath = item.App.IconPath,
+                Enabled = true
+            });
+        }
+
+        if (apps.Count == 0)
+        {
+            ErrorText.Text = skippedMsg ?? "Нельзя добавить выбранные системные процессы.";
             return;
         }
 
-        SelectedApp = new GuardedApp
-        {
-            Id = Guid.NewGuid().ToString("N"),
-            DisplayName = item.App.DisplayName,
-            ExeName = item.App.ExeName,
-            ExecutablePath = item.App.ExecutablePath,
-            Aumid = item.App.Aumid,
-            IconPath = item.App.IconPath,
-            Enabled = true
-        };
+        SelectedApps = apps;
         DialogResult = true;
     }
 

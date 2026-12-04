@@ -15,9 +15,47 @@ public interface IProcessInspector
 
 public sealed class WindowsProcessInspector : IProcessInspector
 {
-    public IReadOnlySet<string> GetRunningProcessNames()
+    private const uint Th32csSnapProcess = 0x00000002;
+    private static readonly nint InvalidHandleValue = new(-1);
+
+    public IReadOnlySet<string> GetRunningProcessNames() => GetRunningProcessNamesFast();
+
+    internal static HashSet<string> GetRunningProcessNamesFast()
     {
         HashSet<string> running = new(StringComparer.OrdinalIgnoreCase);
+        nint snapshot = CreateToolhelp32Snapshot(Th32csSnapProcess, 0);
+        if (snapshot != nint.Zero && snapshot != InvalidHandleValue)
+        {
+            try
+            {
+                PROCESSENTRY32W entry = new()
+                {
+                    dwSize = (uint)Marshal.SizeOf<PROCESSENTRY32W>()
+                };
+                if (Process32FirstW(snapshot, ref entry))
+                {
+                    do
+                    {
+                        if (!string.IsNullOrWhiteSpace(entry.szExeFile))
+                        {
+                            running.Add(entry.szExeFile);
+                        }
+                    }
+                    while (Process32NextW(snapshot, ref entry));
+                }
+
+                return running;
+            }
+            catch
+            {
+                // Fall back to Process.GetProcesses() below.
+            }
+            finally
+            {
+                _ = CloseHandle(snapshot);
+            }
+        }
+
         Process[] all = Process.GetProcesses();
         try
         {
@@ -46,6 +84,37 @@ public sealed class WindowsProcessInspector : IProcessInspector
 
         return running;
     }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct PROCESSENTRY32W
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public nint th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32FirstW(nint hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32NextW(nint hSnapshot, ref PROCESSENTRY32W lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(nint hObject);
 
     public bool IsProcessRunning(string exeName)
     {
@@ -531,6 +600,13 @@ public sealed class GuardDaemon : IDisposable
                 }
 
                 await RefreshVpnGeoProfileIfNeededAsync(result.DetectedIp.Trim(), _cts.Token).ConfigureAwait(false);
+                lock (_stateLock)
+                {
+                    if (SyncOsGeoLocked())
+                    {
+                        _configStore.Save(_config);
+                    }
+                }
             }
             else
             {
@@ -540,6 +616,10 @@ public sealed class GuardDaemon : IDisposable
                 {
                     _lastSiteIpVerifiedByDomainUtc.Clear();
                     SyncHostsSiteBlockerLocked();
+                    if (SyncOsGeoLocked())
+                    {
+                        _configStore.Save(_config);
+                    }
                 }
             }
 
@@ -557,7 +637,30 @@ public sealed class GuardDaemon : IDisposable
         }
     }
 
-    public async Task<SiteAccessDecision> VerifySiteAccessAsync(string host, CancellationToken ct = default, bool forceFresh = false)
+    private bool ShouldBlockDomainInYandexLocked(string matchedDomain)
+    {
+        if (!_config.BlockProtectedSitesInYandexBrowser)
+        {
+            return false;
+        }
+
+        if (_config.SiteFolders.Count > 0)
+        {
+            return _config.SiteFolders.Any(folder =>
+                folder.Enabled &&
+                folder.BlockInYandexBrowser &&
+                SiteGuardProxy.MatchGuardedDomain(matchedDomain, folder.Domains) is not null);
+        }
+
+        SiteDomainPack claudePack = SiteGuardProxy.BuiltInPacks[0];
+        return SiteGuardProxy.MatchGuardedDomain(matchedDomain, claudePack.Domains) is not null;
+    }
+
+    public async Task<SiteAccessDecision> VerifySiteAccessAsync(
+        string host,
+        CancellationToken ct = default,
+        bool forceFresh = false,
+        string? clientProcessName = null)
     {
         string? matchedDomain;
         List<string> expectedIps;
@@ -579,6 +682,19 @@ public sealed class GuardDaemon : IDisposable
             if (_siteTempBypassUntilUtc.TryGetValue(matchedDomain, out DateTime bypassUntil) && now < bypassUntil)
             {
                 return new SiteAccessDecision(true, matchedDomain, LastIpCheck?.DetectedIp, expectedIps, null);
+            }
+
+            if (ShouldBlockDomainInYandexLocked(matchedDomain) &&
+                ProcessLauncher.IsYandexBrowserExe(clientProcessName) &&
+                !string.IsNullOrWhiteSpace(ResolveCleanProtectedBrowserPathLocked()))
+            {
+                return new SiteAccessDecision(
+                    false,
+                    matchedDomain,
+                    LastIpCheck?.DetectedIp,
+                    expectedIps,
+                    "Яндекс Браузер скрыт от этой папки сайтов для защиты аккаунта. Нажмите «Открыть в чистом браузере» или разрешите на 10 мин по коду.",
+                    IsBrowserPolicyBlock: true);
             }
 
             if (!forceFresh)
@@ -769,7 +885,9 @@ public sealed class GuardDaemon : IDisposable
 
         if (shouldLog)
         {
-            string sourcePrefix = isBrowser ? "браузере" : evt.ClientProcessName!;
+            string sourcePrefix = !string.IsNullOrWhiteSpace(evt.ClientProcessName)
+                ? evt.ClientProcessName
+                : "браузере";
             Log(ActivityLevel.Allow, $"Сайт {target} ({sourcePrefix}): IP {evt.DetectedIp} подтверждён.");
         }
 
@@ -836,6 +954,97 @@ public sealed class GuardDaemon : IDisposable
         return (allGood, summary);
     }
 
+    public async Task<(bool Ok, int PassedCount, int TotalCount, string Summary)> RunFullSecurityAuditAsync()
+    {
+        GuardConfig snap = ConfigSnapshot;
+        bool isAdmin = ElevationHelper.IsAdministrator();
+        IpCheckResult check = await RefreshIpNowAsync(_cts.Token).ConfigureAwait(false);
+        bool ipOk = check.Success && IsIpAllowed(check.DetectedIp);
+
+        VpnGeoProfile? geo = CurrentVpnGeo;
+        string? tz = geo?.IanaTimezone ?? snap.LastVpnIanaTimezone;
+        string? cc = geo?.CountryCode ?? snap.LastVpnCountryCode;
+        string? icuDir = EnsureIcuTimezoneDirIfMasked(tz, snap.MaskAppGeoAndWebRtc);
+        bool icuOk = snap.MaskAppGeoAndWebRtc &&
+                     !string.IsNullOrWhiteSpace(icuDir) &&
+                     File.Exists(Path.Combine(icuDir, IcuTimezoneOverride.WindowsZonesFileName));
+
+        bool dnsOk = snap.ProtectionEnabled && IsDnsLeakProtectionActive();
+
+        List<GuardedApp> enabledApps = snap.GuardedApps.Where(a => a.Enabled).ToList();
+        int isoCount = isAdmin ? enabledApps.Count(a => _firewallManager.HasActiveIsolationRules(a.Id)) : 0;
+        bool fwIsoOk = snap.ProtectionEnabled && isAdmin && enabledApps.Count > 0 && isoCount == enabledApps.Count;
+
+        bool pacHttpOk = false;
+        int port = _siteGuardProxy?.ListenPort ?? 0;
+        if (_siteGuardProxy is { IsRunning: true } && port > 0)
+        {
+            try
+            {
+                using System.Net.Http.HttpClient client = new(new System.Net.Http.HttpClientHandler { UseProxy = false })
+                {
+                    Timeout = TimeSpan.FromSeconds(2)
+                };
+                string body = await client.GetStringAsync($"http://127.0.0.1:{port}/proxy.pac").ConfigureAwait(false);
+                pacHttpOk = body.Contains("FindProxyForURL", StringComparison.Ordinal);
+            }
+            catch
+            {
+                pacHttpOk = false;
+            }
+        }
+
+        string? regPac = new WindowsSystemProxyBackend().GetAutoConfigUrl();
+        bool pacRegOk = SiteGuardProxy.IsOwnedPacUrl(regPac);
+        bool siteGuardOk = snap.ProtectionEnabled && snap.SiteGuardEnabled && pacHttpOk && pacRegOk;
+        int yandexBlockedFolders = snap.BlockProtectedSitesInYandexBrowser
+            ? snap.SiteFolders.Count(f => f.Enabled && f.BlockInYandexBrowser)
+            : 0;
+
+        bool isDefaultHandler = LinkHandlerRegistrar.IsDefaultHttpAndHttpsHandler();
+        string? cleanBrowser = !string.IsNullOrWhiteSpace(snap.ProtectedSitesBrowserPath) &&
+                               File.Exists(snap.ProtectedSitesBrowserPath) &&
+                               !ProcessLauncher.IsYandexBrowserExe(snap.ProtectedSitesBrowserPath)
+            ? snap.ProtectedSitesBrowserPath
+            : ConfigStore.FindDefaultCleanAiBrowserPath();
+        bool cleanProfileExists = Directory.Exists(ProcessLauncher.GetIsolatedAiBrowserProfileDir());
+        bool routingOk = isDefaultHandler && !string.IsNullOrWhiteSpace(cleanBrowser);
+
+        IReadOnlySet<string>? runningNow = _processInspector.GetRunningProcessNames();
+        List<string> unguardedAi = [];
+        foreach (string aiExe in new[] { "Claude.exe", "ChatGPT.exe", "Codex.exe" })
+        {
+            bool running = runningNow is not null
+                ? runningNow.Contains(aiExe)
+                : _processInspector.IsProcessRunning(aiExe);
+            bool guarded = enabledApps.Any(a => string.Equals(a.ExeName, aiExe, StringComparison.OrdinalIgnoreCase));
+            if (running && !guarded)
+            {
+                unguardedAi.Add(aiExe);
+            }
+        }
+        bool noUnguardedAi = unguardedAi.Count == 0;
+
+        bool[] checks = [isAdmin, ipOk, icuOk, dnsOk, fwIsoOk, siteGuardOk, routingOk, noUnguardedAi];
+        int passed = checks.Count(c => c);
+        int total = checks.Length;
+
+        string ipDisplay = check.Success ? (check.DetectedIp ?? "?") : "нет сети / Kill Switch";
+        string cleanName = string.IsNullOrWhiteSpace(cleanBrowser) ? "не найден" : Path.GetFileNameWithoutExtension(cleanBrowser);
+        string summary =
+            $"Результат аудита: {passed} / {total}\n\n" +
+            $"{(isAdmin ? "[OK]" : "[!!]")} 1. Права администратора: {(isAdmin ? "есть (IFEO и Firewall активны)" : "НЕТ — запустите от имени администратора")}\n" +
+            $"{(ipOk ? "[OK]" : "[!!]")} 2. Внешний IP и GeoIP: {ipDisplay} ({(string.IsNullOrWhiteSpace(cc) ? "?" : cc)}, {(ipOk ? "совпадает" : "НЕ совпадает")})\n" +
+            $"{(icuOk ? "[OK]" : "[!!]")} 3. Часовой пояс: {(icuOk ? $"ICU={tz}" : "ICU не готов")}, Windows TZ={(snap.SyncWindowsTimezoneToVpn ? "синхр. с VPN" : "не меняется")}\n" +
+            $"{(dnsOk ? "[OK]" : "[!!]")} 4. DNS SMHNR-щит Windows: {(dnsOk ? "включён" : "выключен")}\n" +
+            $"{(fwIsoOk ? "[OK]" : "[!!]")} 5. Firewall-изоляция (LAN/IPv6): {isoCount} из {enabledApps.Count} приложений\n" +
+            $"{(siteGuardOk ? "[OK]" : "[!!]")} 6. Щит сайтов: {(pacHttpOk ? $"127.0.0.1:{port} OK" : "прокси выкл")}, Hosts={(IsHostsSiteBlockerActive ? "блок" : "открыто")}, папок без Яндекса={yandexBlockedFolders}\n" +
+            $"{(routingOk ? "[OK]" : "[!!]")} 7. Маршрутизация ссылок: {(isDefaultHandler ? "IpGuard по умолчанию" : "НЕ по умолчанию")}, чистый={cleanName}, профиль={(cleanProfileExists ? "создан" : "будет создан при первом запуске")}, программ={snap.CleanBrowserSourceApps.Count}\n" +
+            $"{(noUnguardedAi ? "[OK]" : "[!!]")} 8. Запущенные ИИ без защиты: {(noUnguardedAi ? "не обнаружены" : $"{string.Join(", ", unguardedAi)} — добавьте в список и перезапустите!")}";
+
+        return (passed == total, passed, total, summary);
+    }
+
     public void ShutdownSiteGuard()
     {
         _hostsSiteBlocker?.ClearBlockedDomains();
@@ -886,6 +1095,7 @@ public sealed class GuardDaemon : IDisposable
             _config.LastVpnCountryName = profile.CountryName;
             _config.LastVpnIanaTimezone = profile.IanaTimezone;
             shouldPrewarmIcu = _config.MaskAppGeoAndWebRtc;
+            changed |= SyncOsGeoLocked();
 
             if (changed)
             {
@@ -978,7 +1188,12 @@ public sealed class GuardDaemon : IDisposable
                 return await HandleLaunchRequestAsync(request.AppId ?? string.Empty, request.PinCode, request.AllowOnce).ConfigureAwait(false);
 
             case IpcAction.RequestOpenUrl:
-                return await HandleOpenUrlRequestAsync(request.Url ?? string.Empty, request.PinCode, request.AllowOnce).ConfigureAwait(false);
+                return await HandleOpenUrlRequestAsync(
+                    request.Url ?? string.Empty,
+                    request.PinCode,
+                    request.AllowOnce,
+                    forceCleanAiBrowser: false,
+                    sourceAppExe: request.SourceAppExe).ConfigureAwait(false);
 
             case IpcAction.DisableProtectionWithPin:
                 if (DisableProtectionWithPin(request.PinCode ?? string.Empty, out string? error))
@@ -1017,15 +1232,161 @@ public sealed class GuardDaemon : IDisposable
     public Task<IpcResponse> HandleWindowRestoreCheckAsync(string appId, string? pinCode, bool bypassOnce) =>
         EvaluateAccessAsync(appId, pinCode, bypassOnce, isWindowRestore: true);
 
-    public async Task<IpcResponse> HandleOpenUrlRequestAsync(string url, string? pinCode, bool bypassOnce)
+    public static bool IsGuardedUrl(string? url, IEnumerable<string> guardedDomains)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return false;
+        }
+
+        string candidate = url.Trim();
+        if (!Uri.TryCreate(candidate, UriKind.Absolute, out Uri? uri) || string.IsNullOrWhiteSpace(uri.Host))
+        {
+            if (!Uri.TryCreate($"https://{candidate}", UriKind.Absolute, out uri) || string.IsNullOrWhiteSpace(uri.Host))
+            {
+                return false;
+            }
+        }
+
+        return SiteGuardProxy.MatchGuardedDomain(uri.Host, guardedDomains) is not null;
+    }
+
+    public static bool IsCleanBrowserSourceApp(string? sourceAppExe, IEnumerable<string>? configuredApps)
+    {
+        if (string.IsNullOrWhiteSpace(sourceAppExe) || configuredApps is null)
+        {
+            return false;
+        }
+
+        string normalizedSource = Path.GetFileName(sourceAppExe.Trim());
+        if (string.IsNullOrWhiteSpace(normalizedSource))
+        {
+            return false;
+        }
+
+        foreach (string rawConfigured in configuredApps)
+        {
+            if (string.IsNullOrWhiteSpace(rawConfigured))
+            {
+                continue;
+            }
+
+            string normalizedTarget = Path.GetFileName(rawConfigured.Trim());
+            if (string.Equals(normalizedSource, normalizedTarget, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            bool sourceIsClaude = string.Equals(normalizedSource, "Claude.exe", StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(normalizedSource, "claude-desktop.exe", StringComparison.OrdinalIgnoreCase);
+            bool targetIsClaude = string.Equals(normalizedTarget, "Claude.exe", StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(normalizedTarget, "claude-desktop.exe", StringComparison.OrdinalIgnoreCase);
+            if (sourceIsClaude && targetIsClaude)
+            {
+                return true;
+            }
+
+            bool sourceIsChatGpt = string.Equals(normalizedSource, "ChatGPT.exe", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(normalizedSource, "chatgpt-desktop.exe", StringComparison.OrdinalIgnoreCase);
+            bool targetIsChatGpt = string.Equals(normalizedTarget, "ChatGPT.exe", StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(normalizedTarget, "chatgpt-desktop.exe", StringComparison.OrdinalIgnoreCase);
+            if (sourceIsChatGpt && targetIsChatGpt)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private string? ResolveRegularBrowserPathLocked() =>
+        !string.IsNullOrWhiteSpace(_config.PreferredLinkBrowserPath) && File.Exists(_config.PreferredLinkBrowserPath)
+            ? _config.PreferredLinkBrowserPath
+            : ConfigStore.FindDefaultBrowserPath();
+
+    private string? ResolveCleanProtectedBrowserPathLocked() =>
+        !string.IsNullOrWhiteSpace(_config.ProtectedSitesBrowserPath) &&
+        File.Exists(_config.ProtectedSitesBrowserPath) &&
+        !ProcessLauncher.IsYandexBrowserExe(_config.ProtectedSitesBrowserPath)
+            ? _config.ProtectedSitesBrowserPath
+            : ConfigStore.FindDefaultCleanAiBrowserPath();
+
+    public async Task<(bool Launched, string? ErrorMessage, IpcResponse? BlockedResponse)> TryLaunchCleanAiBrowserForUrlAsync(string url)
+    {
+        IpcResponse resp = await HandleOpenUrlRequestAsync(url, pinCode: null, bypassOnce: false, forceCleanAiBrowser: true)
+            .ConfigureAwait(false);
+        if (!resp.Allowed)
+        {
+            return (false, resp.ErrorMessage, resp);
+        }
+
+        LaunchEnvironmentOptions envOpts = new(
+            resp.VpnTimezone,
+            MaskLocaleAndWebRtc: true,
+            ForceEnglishBrowserUi: true,
+            IcuTimezoneDir: resp.IcuTimezoneDir,
+            UserDataDir: resp.UseIsolatedBrowserProfile ? ProcessLauncher.GetIsolatedAiBrowserProfileDir() : null);
+
+        bool ok = ProcessLauncher.LaunchCleanAiBrowser(resp.TargetBrowserPath, url, envOpts, out string? error);
+        return (ok, error, null);
+    }
+
+    public Task<IpcResponse> HandleOpenUrlRequestAsync(string url, string? pinCode, bool bypassOnce) =>
+        HandleOpenUrlRequestAsync(url, pinCode, bypassOnce, forceCleanAiBrowser: false, sourceAppExe: null);
+
+    public Task<IpcResponse> HandleOpenUrlRequestAsync(
+        string url,
+        string? pinCode,
+        bool bypassOnce,
+        bool forceCleanAiBrowser) =>
+        HandleOpenUrlRequestAsync(url, pinCode, bypassOnce, forceCleanAiBrowser, sourceAppExe: null);
+
+    public async Task<IpcResponse> HandleOpenUrlRequestAsync(
+        string url,
+        string? pinCode,
+        bool bypassOnce,
+        bool forceCleanAiBrowser,
+        string? sourceAppExe)
     {
         GuardConfig snap = ConfigSnapshot;
-        string? browserPath = !string.IsNullOrWhiteSpace(snap.PreferredLinkBrowserPath) && File.Exists(snap.PreferredLinkBrowserPath)
-            ? snap.PreferredLinkBrowserPath
-            : ConfigStore.FindDefaultBrowserPath();
+        bool isGuarded = IsGuardedUrl(url, snap.GetEffectiveGuardedDomains());
+        bool fromCleanSourceApp = IsCleanBrowserSourceApp(sourceAppExe, snap.CleanBrowserSourceApps);
+        bool shouldUseCleanBrowser = forceCleanAiBrowser || isGuarded || fromCleanSourceApp;
+        string? regularBrowserPath;
+        string? cleanBrowserPath;
+        lock (_stateLock)
+        {
+            regularBrowserPath = ResolveRegularBrowserPathLocked();
+            cleanBrowserPath = ResolveCleanProtectedBrowserPathLocked();
+        }
+
+        if (snap.RouteOnlyGuardedLinks && !shouldUseCleanBrowser)
+        {
+            return new IpcResponse
+            {
+                Ok = true,
+                Allowed = true,
+                ProtectionEnabled = snap.ProtectionEnabled,
+                DetectedIp = LastIpCheck?.DetectedIp,
+                ExpectedIps = snap.AllowedIps,
+                TargetBrowserPath = regularBrowserPath,
+                UseIsolatedBrowserProfile = false,
+                IsGuardedUrl = false,
+                MaskAppGeoAndWebRtc = false,
+                ForceEnglishBrowserUi = false
+            };
+        }
+
+        string? browserPath = shouldUseCleanBrowser && !string.IsNullOrWhiteSpace(cleanBrowserPath)
+            ? cleanBrowserPath
+            : regularBrowserPath;
+        bool useIsolated = shouldUseCleanBrowser &&
+                           snap.UseIsolatedProfileForProtectedSites &&
+                           !ProcessLauncher.IsYandexBrowserExe(browserPath);
 
         if (!snap.ProtectionEnabled)
         {
+            string? activeTz = CurrentVpnGeo?.IanaTimezone ?? snap.LastVpnIanaTimezone;
             return new IpcResponse
             {
                 Ok = true,
@@ -1033,10 +1394,12 @@ public sealed class GuardDaemon : IDisposable
                 DetectedIp = LastIpCheck?.DetectedIp,
                 ExpectedIps = snap.AllowedIps,
                 TargetBrowserPath = browserPath,
-                VpnTimezone = snap.LastVpnIanaTimezone,
-                IcuTimezoneDir = EnsureIcuTimezoneDirIfMasked(snap.LastVpnIanaTimezone, snap.MaskAppGeoAndWebRtc),
-                MaskAppGeoAndWebRtc = snap.MaskAppGeoAndWebRtc,
-                ForceEnglishBrowserUi = snap.ForceEnglishBrowserUi
+                UseIsolatedBrowserProfile = useIsolated,
+                IsGuardedUrl = isGuarded,
+                VpnTimezone = activeTz,
+                IcuTimezoneDir = EnsureIcuTimezoneDirIfMasked(activeTz, useIsolated || snap.MaskAppGeoAndWebRtc),
+                MaskAppGeoAndWebRtc = useIsolated || snap.MaskAppGeoAndWebRtc,
+                ForceEnglishBrowserUi = useIsolated || snap.ForceEnglishBrowserUi
             };
         }
 
@@ -1059,6 +1422,7 @@ public sealed class GuardDaemon : IDisposable
                     ProtectionEnabled = true,
                     ExpectedIps = snap.AllowedIps,
                     DetectedIp = LastIpCheck?.DetectedIp,
+                    IsGuardedUrl = isGuarded,
                     ErrorMessage = pinErr ?? "Неверный код доступа."
                 };
             }
@@ -1066,6 +1430,7 @@ public sealed class GuardDaemon : IDisposable
             DisarmBrowserForLinkIfGuardedLocked(browserPath, bypassPinOnce: true);
             Log(ActivityLevel.Warn, $"Одноразовый переход по ссылке по коду: {url}");
             StateChanged?.Invoke();
+            string? activeTz = CurrentVpnGeo?.IanaTimezone ?? snap.LastVpnIanaTimezone;
             return new IpcResponse
             {
                 Ok = true,
@@ -1074,10 +1439,12 @@ public sealed class GuardDaemon : IDisposable
                 DetectedIp = LastIpCheck?.DetectedIp,
                 ExpectedIps = snap.AllowedIps,
                 TargetBrowserPath = browserPath,
-                VpnTimezone = snap.LastVpnIanaTimezone,
-                IcuTimezoneDir = EnsureIcuTimezoneDirIfMasked(snap.LastVpnIanaTimezone, snap.MaskAppGeoAndWebRtc),
-                MaskAppGeoAndWebRtc = snap.MaskAppGeoAndWebRtc,
-                ForceEnglishBrowserUi = snap.ForceEnglishBrowserUi
+                UseIsolatedBrowserProfile = useIsolated,
+                IsGuardedUrl = isGuarded,
+                VpnTimezone = activeTz,
+                IcuTimezoneDir = EnsureIcuTimezoneDirIfMasked(activeTz, useIsolated || snap.MaskAppGeoAndWebRtc),
+                MaskAppGeoAndWebRtc = useIsolated || snap.MaskAppGeoAndWebRtc,
+                ForceEnglishBrowserUi = useIsolated || snap.ForceEnglishBrowserUi
             };
         }
 
@@ -1087,6 +1454,7 @@ public sealed class GuardDaemon : IDisposable
             if (check.Success && IsIpAllowedLocked(check.DetectedIp))
             {
                 DisarmBrowserForLinkIfGuardedLocked(browserPath, bypassPinOnce: false);
+                string? activeTz = CurrentVpnGeo?.IanaTimezone ?? _config.LastVpnIanaTimezone;
                 Log(ActivityLevel.Allow, $"Разрешён переход по ссылке (IP {check.DetectedIp} подтверждён).");
                 StateChanged?.Invoke();
                 return new IpcResponse
@@ -1097,10 +1465,12 @@ public sealed class GuardDaemon : IDisposable
                     DetectedIp = check.DetectedIp,
                     ExpectedIps = [.. _config.AllowedIps],
                     TargetBrowserPath = browserPath,
-                    VpnTimezone = _config.LastVpnIanaTimezone,
-                    IcuTimezoneDir = EnsureIcuTimezoneDirIfMasked(_config.LastVpnIanaTimezone, _config.MaskAppGeoAndWebRtc),
-                    MaskAppGeoAndWebRtc = _config.MaskAppGeoAndWebRtc,
-                    ForceEnglishBrowserUi = _config.ForceEnglishBrowserUi
+                    UseIsolatedBrowserProfile = useIsolated,
+                    IsGuardedUrl = isGuarded,
+                    VpnTimezone = activeTz,
+                    IcuTimezoneDir = EnsureIcuTimezoneDirIfMasked(activeTz, useIsolated || _config.MaskAppGeoAndWebRtc),
+                    MaskAppGeoAndWebRtc = useIsolated || _config.MaskAppGeoAndWebRtc,
+                    ForceEnglishBrowserUi = useIsolated || _config.ForceEnglishBrowserUi
                 };
             }
 
@@ -1115,6 +1485,7 @@ public sealed class GuardDaemon : IDisposable
                 ProtectionEnabled = _config.ProtectionEnabled,
                 DetectedIp = check.DetectedIp,
                 ExpectedIps = [.. _config.AllowedIps],
+                IsGuardedUrl = isGuarded,
                 ErrorMessage = reason
             };
         }
@@ -1485,6 +1856,11 @@ public sealed class GuardDaemon : IDisposable
                 {
                     TryBlockApp(app);
                 }
+            }
+
+            if (SyncOsGeoLocked())
+            {
+                _configStore.Save(_config);
             }
         }
 
@@ -2291,17 +2667,65 @@ public sealed class GuardDaemon : IDisposable
         _hostsSiteBlocker.ApplyBlockedDomains(domainsToBlock);
     }
 
-    private void RevertSystemGeoAndDnsLocked()
+    private bool RevertSystemGeoAndDnsLocked()
     {
-        bool ownedDns = _config.OwnedDnsSmhnrPolicy;
+        bool prevOwnedDns = _config.OwnedDnsSmhnrPolicy;
+        string? prevOrigTz = _config.OriginalWindowsTimezoneId;
+        string? prevOrigGeo = _config.OriginalWindowsGeoId;
+
+        bool ownedDns = prevOwnedDns;
         _systemGeoShield.ApplyDnsLeakProtection(false, ref ownedDns);
         _config.OwnedDnsSmhnrPolicy = ownedDns;
 
-        string? origTz = _config.OriginalWindowsTimezoneId;
-        string? origGeo = _config.OriginalWindowsGeoId;
+        string? origTz = prevOrigTz;
+        string? origGeo = prevOrigGeo;
         _systemGeoShield.ApplyOsGeoSync(false, null, ref origTz, ref origGeo);
         _config.OriginalWindowsTimezoneId = origTz;
         _config.OriginalWindowsGeoId = origGeo;
+
+        return prevOwnedDns != _config.OwnedDnsSmhnrPolicy ||
+               !string.Equals(prevOrigTz, _config.OriginalWindowsTimezoneId, StringComparison.Ordinal) ||
+               !string.Equals(prevOrigGeo, _config.OriginalWindowsGeoId, StringComparison.Ordinal);
+    }
+
+    private bool SyncOsGeoLocked()
+    {
+        string? prevOrigTz = _config.OriginalWindowsTimezoneId;
+        string? prevOrigGeo = _config.OriginalWindowsGeoId;
+
+        bool shouldSyncOsTz = _config.ProtectionEnabled &&
+                              _config.SyncWindowsTimezoneToVpn &&
+                              CurrentVpnGeo is not null &&
+                              LastIpCheck is { Success: true } &&
+                              IsIpAllowedLocked(LastIpCheck.DetectedIp);
+
+        string? ot = prevOrigTz;
+        string? og = prevOrigGeo;
+        if (shouldSyncOsTz)
+        {
+            if (_systemGeoShield.ApplyOsGeoSync(true, CurrentVpnGeo, ref ot, ref og))
+            {
+                _config.OriginalWindowsTimezoneId = ot;
+                _config.OriginalWindowsGeoId = og;
+                if (!string.Equals(prevOrigTz, ot, StringComparison.Ordinal) ||
+                    !string.Equals(prevOrigGeo, og, StringComparison.Ordinal))
+                {
+                    Log(ActivityLevel.Info, $"Часовой пояс Windows синхронизирован с VPN ({CurrentVpnGeo!.IanaTimezone}).");
+                }
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(prevOrigTz) || !string.IsNullOrWhiteSpace(prevOrigGeo))
+        {
+            if (_systemGeoShield.ApplyOsGeoSync(false, null, ref ot, ref og))
+            {
+                _config.OriginalWindowsTimezoneId = ot;
+                _config.OriginalWindowsGeoId = og;
+                Log(ActivityLevel.Info, "Системный часовой пояс Windows восстановлен.");
+            }
+        }
+
+        return !string.Equals(prevOrigTz, _config.OriginalWindowsTimezoneId, StringComparison.Ordinal) ||
+               !string.Equals(prevOrigGeo, _config.OriginalWindowsGeoId, StringComparison.Ordinal);
     }
 
     public void SyncIfeoRules()
@@ -2319,7 +2743,10 @@ public sealed class GuardDaemon : IDisposable
             TryDisarmAllOwned(_config.GuardedApps);
             TryUnblockAllOwned();
             RemoveAllPrivacyIsolation(_config.GuardedApps);
-            RevertSystemGeoAndDnsLocked();
+            if (RevertSystemGeoAndDnsLocked())
+            {
+                _configStore.Save(_config);
+            }
             SyncSiteGuardLocked();
             return;
         }
@@ -2327,34 +2754,14 @@ public sealed class GuardDaemon : IDisposable
         SyncSiteGuardLocked();
 
         bool prevOwnedDns = _config.OwnedDnsSmhnrPolicy;
-        bool prevSyncOs = _config.SyncWindowsTimezoneToVpn;
-        string? prevOrigTz = _config.OriginalWindowsTimezoneId;
-        string? prevOrigGeo = _config.OriginalWindowsGeoId;
 
         bool ownedDns = prevOwnedDns;
         _systemGeoShield.ApplyDnsLeakProtection(_config.BlockDnsLeaks, ref ownedDns);
         _config.OwnedDnsSmhnrPolicy = ownedDns;
 
-        // Keep Windows system clock/timezone untouched; restore any previously changed OS timezone automatically.
-        if (_config.SyncWindowsTimezoneToVpn ||
-            !string.IsNullOrWhiteSpace(_config.OriginalWindowsTimezoneId) ||
-            !string.IsNullOrWhiteSpace(_config.OriginalWindowsGeoId))
-        {
-            _config.SyncWindowsTimezoneToVpn = false;
-            string? ot = _config.OriginalWindowsTimezoneId;
-            string? og = _config.OriginalWindowsGeoId;
-            if (_systemGeoShield.ApplyOsGeoSync(false, null, ref ot, ref og))
-            {
-                _config.OriginalWindowsTimezoneId = ot;
-                _config.OriginalWindowsGeoId = og;
-                Log(ActivityLevel.Info, "Системное время Windows восстановлено (маскировка TZ работает только внутри приложений).");
-            }
-        }
+        bool osGeoChanged = SyncOsGeoLocked();
 
-        if (prevOwnedDns != _config.OwnedDnsSmhnrPolicy ||
-            prevSyncOs != _config.SyncWindowsTimezoneToVpn ||
-            !string.Equals(prevOrigTz, _config.OriginalWindowsTimezoneId, StringComparison.Ordinal) ||
-            !string.Equals(prevOrigGeo, _config.OriginalWindowsGeoId, StringComparison.Ordinal))
+        if (prevOwnedDns != _config.OwnedDnsSmhnrPolicy || osGeoChanged)
         {
             _configStore.Save(_config);
         }
@@ -2710,6 +3117,15 @@ public sealed class GuardDaemon : IDisposable
             LockAllForNetworkTransition();
             if (e.Mode == PowerModes.Resume)
             {
+                string? resumeTz;
+                bool maskGeo;
+                lock (_stateLock)
+                {
+                    resumeTz = CurrentVpnGeo?.IanaTimezone ?? _config.LastVpnIanaTimezone;
+                    maskGeo = _config.MaskAppGeoAndWebRtc;
+                }
+                _ = EnsureIcuTimezoneDirIfMasked(resumeTz, maskGeo);
+
                 _ = Task.Run(async () =>
                 {
                     await Task.Delay(500).ConfigureAwait(false);
@@ -2750,7 +3166,7 @@ public sealed class GuardDaemon : IDisposable
                    (_siteGuardProxy?.ActiveTunnelCount ?? 0) > 0;
         }
 
-        int nextDelayMs = busy ? 600 : 2500;
+        int nextDelayMs = busy ? 1500 : 4000;
         try
         {
             _pollTimer.Change(nextDelayMs, Timeout.Infinite);
@@ -2813,6 +3229,7 @@ public sealed class GuardDaemon : IDisposable
         Name = f.Name,
         BuiltInPackId = f.BuiltInPackId,
         Enabled = f.Enabled,
+        BlockInYandexBrowser = f.BlockInYandexBrowser,
         Domains = [.. f.Domains]
     };
 
@@ -2834,6 +3251,7 @@ public sealed class GuardDaemon : IDisposable
             MaskAppGeoAndWebRtc = src.MaskAppGeoAndWebRtc,
             ForceEnglishBrowserUi = src.ForceEnglishBrowserUi,
             SyncWindowsTimezoneToVpn = src.SyncWindowsTimezoneToVpn,
+            QuietNotifications = src.QuietNotifications,
             SiteGuardEnabled = src.SiteGuardEnabled,
             GuardedDomains = [.. src.GuardedDomains],
             SiteFolders = src.SiteFolders.Select(CloneSiteFolder).ToList(),
@@ -2843,6 +3261,11 @@ public sealed class GuardDaemon : IDisposable
             OwnedAutoConfigUrl = src.OwnedAutoConfigUrl,
             PreviousAutoConfigUrl = src.PreviousAutoConfigUrl,
             PreferredLinkBrowserPath = src.PreferredLinkBrowserPath,
+            ProtectedSitesBrowserPath = src.ProtectedSitesBrowserPath,
+            UseIsolatedProfileForProtectedSites = src.UseIsolatedProfileForProtectedSites,
+            RouteOnlyGuardedLinks = src.RouteOnlyGuardedLinks,
+            BlockProtectedSitesInYandexBrowser = src.BlockProtectedSitesInYandexBrowser,
+            CleanBrowserSourceApps = [.. src.CleanBrowserSourceApps],
             LastVpnCountryCode = src.LastVpnCountryCode,
             LastVpnCountryName = src.LastVpnCountryName,
             LastVpnIanaTimezone = src.LastVpnIanaTimezone,

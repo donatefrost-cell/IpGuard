@@ -192,6 +192,14 @@
                 </StackPanel>
             </Border>
 
+            <!-- Optional Clean AI Browser Launch Button (when blocked inside Yandex Browser or SiteGuard) -->
+            <Button x:Name="OpenInCleanBrowserButton"
+                    Content="Открыть в чистом браузере (Chrome/Edge)"
+                    Style="{StaticResource PrimaryButton}"
+                    Visibility="Collapsed"
+                    Margin="0,0,0,10"
+                    Click="OpenInCleanBrowser_Click"/>
+
             <!-- Action buttons (shown when blocked) -->
             <Grid x:Name="ActionButtonsGrid" Visibility="Collapsed">
                 <Grid.ColumnDefinitions>
@@ -202,7 +210,8 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
-                <Button Grid.Column="0"
+                <Button x:Name="RetryCheckButton"
+                        Grid.Column="0"
                         Content="Проверить IP снова"
                         Style="{StaticResource PrimaryButton}"
                         Click="RetryCheck_Click"/>

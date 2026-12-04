@@ -375,7 +375,7 @@ public sealed class GeoAndSecurityTests : IDisposable
             ProtectionEnabled = true,
             BlockDnsLeaks = true,
             MaskAppGeoAndWebRtc = true,
-            SyncWindowsTimezoneToVpn = true,
+            SyncWindowsTimezoneToVpn = false,
             OriginalWindowsTimezoneId = "Russian Standard Time",
             OriginalWindowsGeoId = "203",
             LastVpnCountryCode = "NL",
@@ -403,6 +403,61 @@ public sealed class GeoAndSecurityTests : IDisposable
         Assert.Null(daemon.ConfigSnapshot.OriginalWindowsTimezoneId);
         Assert.Null(daemon.ConfigSnapshot.OriginalWindowsGeoId);
         Assert.Equal(1, geoBackend.DnsPolicyValue);
+    }
+
+    [Fact]
+    public async Task GuardDaemon_OptInOsTimezoneSync_AppliesOnAllowedIp_AndRestoresOnMismatchOrDisable()
+    {
+        ConfigStore store = new(_tempDir);
+        GuardedApp claude = new() { Id = "c1", DisplayName = "Claude", ExeName = "Claude.exe", Enabled = true };
+        store.Save(new GuardConfig
+        {
+            AllowedIps = ["203.0.113.10"],
+            ProtectionEnabled = true,
+            MaskAppGeoAndWebRtc = true,
+            SyncWindowsTimezoneToVpn = true,
+            GuardedApps = [claude]
+        });
+
+        FakeGeoBackend geoBackend = new()
+        {
+            WindowsTimezone = "Russian Standard Time",
+            GeoNation = "203"
+        };
+        FakeIpChecker ip = new() { NextResult = IpCheckResult.Ok("203.0.113.10", "mock", 5) };
+
+        using GuardDaemon daemon = new(
+            store, ip, new IfeoManager(new FakeIfeoRegistry()), new FakeProcessInspector(),
+            @"C:\IpGuard\IpGuard.exe", () => DateTime.UtcNow, TimeSpan.FromSeconds(8),
+            new FakeFirewallManager(), new FakeWindowInspector(),
+            systemGeoShield: new SystemGeoShield(geoBackend),
+            geoLookup: (_, _) => Task.FromResult<VpnGeoProfile?>(new VpnGeoProfile(
+                "203.0.113.10", "NL", "Netherlands", "Europe/Amsterdam", "W. Europe Standard Time", "176")),
+            hasActiveVpnTunnel: () => true);
+
+        await daemon.RefreshIpNowAsync();
+        Assert.Equal("W. Europe Standard Time", geoBackend.WindowsTimezone);
+        Assert.Equal("176", geoBackend.GeoNation);
+        Assert.Equal("Russian Standard Time", daemon.ConfigSnapshot.OriginalWindowsTimezoneId);
+        Assert.Equal("203", daemon.ConfigSnapshot.OriginalWindowsGeoId);
+
+        // IP mismatch automatically restores original Windows timezone and geo.
+        ip.NextResult = IpCheckResult.Ok("198.51.100.42", "mock", 5);
+        await daemon.RefreshIpNowAsync();
+        Assert.Equal("Russian Standard Time", geoBackend.WindowsTimezone);
+        Assert.Equal("203", geoBackend.GeoNation);
+        Assert.Null(daemon.ConfigSnapshot.OriginalWindowsTimezoneId);
+        Assert.Null(daemon.ConfigSnapshot.OriginalWindowsGeoId);
+
+        // Reconnect allowed IP -> reapplies, then turning protection OFF restores again.
+        ip.NextResult = IpCheckResult.Ok("203.0.113.10", "mock", 5);
+        await daemon.RefreshIpNowAsync();
+        Assert.Equal("W. Europe Standard Time", geoBackend.WindowsTimezone);
+
+        Assert.True(daemon.DisableProtectionWithPin(string.Empty, out _));
+        Assert.Equal("Russian Standard Time", geoBackend.WindowsTimezone);
+        Assert.Equal("203", geoBackend.GeoNation);
+        Assert.Null(daemon.ConfigSnapshot.OriginalWindowsTimezoneId);
     }
 
     public void Dispose()

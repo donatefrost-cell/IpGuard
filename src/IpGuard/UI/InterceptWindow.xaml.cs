@@ -27,7 +27,10 @@ public partial class InterceptWindow : Window
     private readonly GuardedApp _app;
     private readonly string _extraArgs;
     private readonly string? _targetUrl;
+    private readonly string? _sourceAppExe;
     private readonly string? _blockedSiteDomain;
+    private readonly string? _blockedClientProcess;
+    private bool _hasCleanBrowserOption;
     private readonly string _pipeName = Environment.GetEnvironmentVariable("IPGUARD_PIPE_NAME") is { Length: > 0 } envPipe
         ? envPipe
         : IpcPipeServer.DefaultPipeName;
@@ -88,11 +91,12 @@ public partial class InterceptWindow : Window
     }
 
     // Mode 4: Standalone URL interception (--open-url <url>)
-    public InterceptWindow(string targetUrl, ConfigStore configStore)
+    public InterceptWindow(string targetUrl, ConfigStore configStore, string? sourceAppExe = null)
     {
         InitializeComponent();
         _mode = InterceptMode.OpenUrl;
         _targetUrl = targetUrl;
+        _sourceAppExe = sourceAppExe;
         _configStore = configStore;
         _extraArgs = string.Empty;
         string? browserPath = ConfigStore.FindDefaultBrowserPath();
@@ -105,7 +109,9 @@ public partial class InterceptWindow : Window
             Enabled = true
         };
 
-        AppNameText.Text = "Проверка IP перед переходом по ссылке";
+        AppNameText.Text = !string.IsNullOrWhiteSpace(sourceAppExe)
+            ? $"Ссылка из {sourceAppExe} → чистый браузер"
+            : "Проверка IP перед переходом по ссылке";
         ShowUrlBadgeIfPresent(targetUrl);
         Loaded += async (_, _) => await RunCheckAsync();
     }
@@ -120,7 +126,9 @@ public partial class InterceptWindow : Window
         _onFinished = onFinished;
         string domain = blockEvent.MatchedDomain ?? blockEvent.Host;
         _blockedSiteDomain = domain;
+        _blockedClientProcess = blockEvent.ClientProcessName;
         _targetUrl = $"https://{blockEvent.Host}";
+        _hasCleanBrowserOption = !string.IsNullOrWhiteSpace(ConfigStore.FindDefaultCleanAiBrowserPath());
         _app = new GuardedApp
         {
             Id = "site-guard",
@@ -133,13 +141,19 @@ public partial class InterceptWindow : Window
         ShowUrlBadgeIfPresent(_targetUrl);
         Closed += (_, _) => _onFinished?.Invoke();
 
+        bool isPolicyBlock = blockEvent.IsBrowserPolicyBlock || ProcessLauncher.IsYandexBrowserExe(blockEvent.ClientProcessName);
+        string hintText = isPolicyBlock
+            ? $"{blockEvent.Reason}"
+            : $"{blockEvent.Reason}\n\nВключите нужный VPN и нажмите «Проверить IP снова», либо разрешите {domain} на 10 мин по коду.";
+
         SetBlockedState(new IpcResponse
         {
             Ok = true,
             Allowed = false,
+            IsBrowserPolicyBlock = blockEvent.IsBrowserPolicyBlock,
             DetectedIp = blockEvent.DetectedIp,
             ExpectedIps = [.. blockEvent.ExpectedIps],
-            ErrorMessage = $"{blockEvent.Reason}\n\nВключите нужный VPN и нажмите «Проверить IP снова», либо разрешите {domain} на 10 мин по коду."
+            ErrorMessage = hintText
         });
     }
 
@@ -233,7 +247,7 @@ public partial class InterceptWindow : Window
                 return;
             }
 
-            SiteAccessDecision decision = await _daemon!.VerifySiteAccessAsync(domain, forceFresh: true);
+            SiteAccessDecision decision = await _daemon!.VerifySiteAccessAsync(domain, CancellationToken.None, forceFresh: true, clientProcessName: _blockedClientProcess);
             if (decision.Allowed)
             {
                 SetAllowedState(decision.DetectedIp, $"Внешний IP {decision.DetectedIp} подтверждён — обновите страницу в браузере.");
@@ -246,9 +260,12 @@ public partial class InterceptWindow : Window
             {
                 Ok = true,
                 Allowed = false,
+                IsBrowserPolicyBlock = decision.IsBrowserPolicyBlock,
                 DetectedIp = decision.DetectedIp,
                 ExpectedIps = [.. decision.ExpectedIps],
-                ErrorMessage = $"{decision.Reason ?? "IP не совпадает."}\n\nВключите нужный VPN и нажмите «Проверить IP снова», либо разрешите {domain} на 10 мин по коду."
+                ErrorMessage = decision.IsBrowserPolicyBlock
+                    ? (decision.Reason ?? "Яндекс Браузер скрыт от этого сайта.")
+                    : $"{decision.Reason ?? "IP не совпадает."}\n\nВключите нужный VPN и нажмите «Проверить IP снова», либо разрешите {domain} на 10 мин по коду."
             });
             return;
         }
@@ -339,6 +356,7 @@ public partial class InterceptWindow : Window
         {
             Action = IpcAction.RequestOpenUrl,
             Url = _targetUrl,
+            SourceAppExe = _sourceAppExe,
             PinCode = pinCode,
             AllowOnce = allowOnce
         }, _pipeName);
@@ -347,11 +365,30 @@ public partial class InterceptWindow : Window
         {
             response = await EvaluateLocallyWithoutDaemonAsync(pinCode, allowOnce);
             GuardConfig cfg = _configStore!.LoadOrCreateDefault();
-            response.TargetBrowserPath = cfg.PreferredLinkBrowserPath ?? ConfigStore.FindDefaultBrowserPath();
+            bool isGuarded = GuardDaemon.IsGuardedUrl(_targetUrl, cfg.GetEffectiveGuardedDomains());
+            bool routeToClean = isGuarded || GuardDaemon.IsCleanBrowserSourceApp(_sourceAppExe, cfg.CleanBrowserSourceApps);
+            string? regularBrowser = !string.IsNullOrWhiteSpace(cfg.PreferredLinkBrowserPath) && File.Exists(cfg.PreferredLinkBrowserPath)
+                ? cfg.PreferredLinkBrowserPath
+                : ConfigStore.FindDefaultBrowserPath();
+            string? cleanBrowser = !string.IsNullOrWhiteSpace(cfg.ProtectedSitesBrowserPath) &&
+                                   File.Exists(cfg.ProtectedSitesBrowserPath) &&
+                                   !ProcessLauncher.IsYandexBrowserExe(cfg.ProtectedSitesBrowserPath)
+                ? cfg.ProtectedSitesBrowserPath
+                : ConfigStore.FindDefaultCleanAiBrowserPath();
+            string? targetBrowser = routeToClean && !string.IsNullOrWhiteSpace(cleanBrowser)
+                ? cleanBrowser
+                : regularBrowser;
+            bool useIsolated = routeToClean &&
+                               cfg.UseIsolatedProfileForProtectedSites &&
+                               !ProcessLauncher.IsYandexBrowserExe(targetBrowser);
+
+            response.TargetBrowserPath = targetBrowser;
+            response.IsGuardedUrl = isGuarded;
+            response.UseIsolatedBrowserProfile = useIsolated;
             response.VpnTimezone = cfg.LastVpnIanaTimezone;
-            response.MaskAppGeoAndWebRtc = cfg.MaskAppGeoAndWebRtc;
-            response.ForceEnglishBrowserUi = cfg.ForceEnglishBrowserUi;
-            response.IcuTimezoneDir = cfg.MaskAppGeoAndWebRtc
+            response.MaskAppGeoAndWebRtc = useIsolated || cfg.MaskAppGeoAndWebRtc;
+            response.ForceEnglishBrowserUi = useIsolated || cfg.ForceEnglishBrowserUi;
+            response.IcuTimezoneDir = (useIsolated || cfg.MaskAppGeoAndWebRtc)
                 ? IcuTimezoneOverride.EnsureOverrideDirectory(cfg.LastVpnIanaTimezone)
                 : null;
         }
@@ -360,7 +397,15 @@ public partial class InterceptWindow : Window
         {
             SetAllowedState(response.DetectedIp);
             await Task.Delay(180);
-            LaunchEnvironmentOptions envOpts = new(response.VpnTimezone, response.MaskAppGeoAndWebRtc, response.ForceEnglishBrowserUi, response.IcuTimezoneDir);
+            string? userDataDir = response.UseIsolatedBrowserProfile
+                ? ProcessLauncher.GetIsolatedAiBrowserProfileDir()
+                : null;
+            LaunchEnvironmentOptions envOpts = new(
+                response.VpnTimezone,
+                response.MaskAppGeoAndWebRtc,
+                response.ForceEnglishBrowserUi,
+                response.IcuTimezoneDir,
+                userDataDir);
             if (!ProcessLauncher.LaunchUrlInBrowser(response.TargetBrowserPath, _targetUrl!, envOpts, out string? urlError))
             {
                 SetBlockedState(new IpcResponse
@@ -481,6 +526,7 @@ public partial class InterceptWindow : Window
             : (string.IsNullOrWhiteSpace(ip) ? $"Открываю {_app.DisplayName}..." : $"Внешний IP {ip} совпадает. Открываю {_app.DisplayName}..."));
         IpComparisonGrid.Visibility = Visibility.Collapsed;
         ActionButtonsGrid.Visibility = Visibility.Collapsed;
+        OpenInCleanBrowserButton.Visibility = Visibility.Collapsed;
         PinPanel.Visibility = Visibility.Collapsed;
     }
 
@@ -491,23 +537,36 @@ public partial class InterceptWindow : Window
         StatusBadge.BorderBrush = new SolidColorBrush(System.Windows.Media.Color.FromRgb(105, 34, 45));
         StatusIconPath.Data = BlockedGeometry;
         StatusIconPath.Fill = new SolidColorBrush(System.Windows.Media.Color.FromRgb(248, 113, 113));
-        HeaderTitle.Text = _mode switch
-        {
-            InterceptMode.OpenUrl => "Переход по ссылке заблокирован",
-            InterceptMode.SiteBlocked => $"Доступ к {_app.DisplayName} закрыт",
-            _ => $"Вход в {_app.DisplayName} закрыт"
-        };
+        bool isPolicyBlock = response.IsBrowserPolicyBlock;
+        bool ipMatches = !string.IsNullOrWhiteSpace(response.DetectedIp) &&
+                         response.ExpectedIps.Any(ip => string.Equals(ip.Trim(), response.DetectedIp.Trim(), StringComparison.OrdinalIgnoreCase));
+
+        HeaderTitle.Text = isPolicyBlock
+            ? $"{_app.DisplayName} скрыт от Яндекс Браузера"
+            : _mode switch
+            {
+                InterceptMode.OpenUrl => "Переход по ссылке заблокирован",
+                InterceptMode.SiteBlocked => $"Доступ к {_app.DisplayName} закрыт",
+                _ => $"Вход в {_app.DisplayName} закрыт"
+            };
         DetailMessageText.Text = response.ErrorMessage ?? "Включите нужный VPS и повторите проверку.";
 
         CurrentIpText.Text = string.IsNullOrWhiteSpace(response.DetectedIp)
             ? "Нет сети / Kill Switch"
             : response.DetectedIp;
+        CurrentIpText.Foreground = (System.Windows.Media.Brush)FindResource(ipMatches ? "EmeraldBrush" : "CrimsonBrush");
         ExpectedIpText.Text = response.ExpectedIps.Count > 0
             ? string.Join(", ", response.ExpectedIps)
             : "Не задан";
 
         IpComparisonGrid.Visibility = Visibility.Visible;
         ActionButtonsGrid.Visibility = Visibility.Visible;
+        RetryCheckButton.Visibility = isPolicyBlock && ipMatches
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        OpenInCleanBrowserButton.Visibility = _mode == InterceptMode.SiteBlocked && _hasCleanBrowserOption
+            ? Visibility.Visible
+            : Visibility.Collapsed;
 
         if (isWrongPin)
         {
@@ -660,6 +719,33 @@ public partial class InterceptWindow : Window
         {
             Close();
         }
+    }
+
+    private async void OpenInCleanBrowser_Click(object sender, RoutedEventArgs e)
+    {
+        if (_daemon is null || string.IsNullOrWhiteSpace(_targetUrl))
+        {
+            return;
+        }
+
+        SetCheckingState();
+        (bool launched, string? err, IpcResponse? blocked) = await _daemon.TryLaunchCleanAiBrowserForUrlAsync(_targetUrl);
+        if (launched)
+        {
+            SetAllowedState(_daemon.LastIpCheck?.DetectedIp, "Открываю в чистом изолированном браузере…");
+            await Task.Delay(300);
+            Close();
+            return;
+        }
+
+        SetBlockedState(blocked ?? new IpcResponse
+        {
+            Ok = true,
+            Allowed = false,
+            DetectedIp = _daemon.LastIpCheck?.DetectedIp,
+            ExpectedIps = _daemon.ConfigSnapshot.AllowedIps,
+            ErrorMessage = err ?? "Не удалось открыть чистый браузер."
+        });
     }
 
     private void Close_Click(object sender, RoutedEventArgs e)

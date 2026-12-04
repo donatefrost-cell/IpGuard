@@ -54,6 +54,7 @@ public sealed class SiteGuardProxyTests
         Assert.Contains("ip-api.com", pacDirect);
         Assert.Contains("return \"PROXY 127.0.0.1:47821\"", pacDirect);
         Assert.Contains("return \"DIRECT\"", pacDirect);
+        Assert.Contains(".replace(/\\.+$/, \"\")", pacDirect);
         Assert.DoesNotContain("dnsResolve", pacDirect);
 
         Assert.Contains("api4.ipify.org", SiteGuardProxy.ExcludedHosts);
@@ -898,6 +899,64 @@ public sealed class SiteGuardProxyTests
         // Calling again with identical domains must NOT rewrite registry or broadcast WM_SETTINGCHANGE.
         proxy.ApplyConfiguration(true, ["claude.ai", "chatgpt.com"], ref owned, ref prev);
         Assert.Equal(1, backend.SetCalls);
+    }
+
+    [Fact]
+    public void HostsSiteBlocker_ExpandsAppAccountsLoginAndWsSubdomains()
+    {
+        IReadOnlyList<string> expanded = HostsSiteBlocker.ExpandHostnamesForDomain("openai.com");
+        Assert.Contains("openai.com", expanded);
+        Assert.Contains("www.openai.com", expanded);
+        Assert.Contains("app.openai.com", expanded);
+        Assert.Contains("accounts.openai.com", expanded);
+        Assert.Contains("login.openai.com", expanded);
+        Assert.Contains("ws.openai.com", expanded);
+    }
+
+    private sealed class FakeCleanupGeoBackend : ISystemGeoBackend
+    {
+        public string Tz { get; set; } = "W. Europe Standard Time";
+        public string? Geo { get; set; } = "176";
+        public int? ReadDisableSmartNameResolution() => null;
+        public bool WriteDisableSmartNameResolution(int? value) => true;
+        public string GetCurrentWindowsTimezoneId() => Tz;
+        public bool SetWindowsTimezone(string windowsTzId) { Tz = windowsTzId; return true; }
+        public string? GetCurrentGeoNation() => Geo;
+        public bool SetGeoNation(string nationId) { Geo = nationId; return true; }
+    }
+
+    [Fact]
+    public void CleanupGuardian_RestoresSavedOriginalOsTimezoneOnCrashRecovery()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "IpGuard_CleanTz_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            ConfigStore store = new(tempDir);
+            store.Save(new GuardConfig
+            {
+                AllowedIps = ["203.0.113.10"],
+                SyncWindowsTimezoneToVpn = true,
+                OriginalWindowsTimezoneId = "Russian Standard Time",
+                OriginalWindowsGeoId = "203"
+            });
+
+            FakeCleanupGeoBackend geoBackend = new();
+            CleanupGuardian.CleanupNetworkLocks(store, new FakeHostsFileBackend(), new FakeSystemProxyBackend(), geoBackend);
+
+            Assert.Equal("Russian Standard Time", geoBackend.Tz);
+            Assert.Equal("203", geoBackend.Geo);
+
+            GuardConfig reloaded = store.LoadOrCreateDefault();
+            Assert.Null(reloaded.OriginalWindowsTimezoneId);
+            Assert.Null(reloaded.OriginalWindowsGeoId);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
     }
 
     private static async Task<string> SendConnectAsync(int proxyPort, string host, int targetPort)

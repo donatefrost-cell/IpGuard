@@ -71,8 +71,21 @@ public partial class MainWindow : Window
         public required string StatusText { get; init; }
         public required System.Windows.Media.Brush StatusBg { get; init; }
         public required System.Windows.Media.Brush StatusFg { get; init; }
+        public required bool BlockInYandexBrowser { get; init; }
+        public required string YandexChipText { get; init; }
+        public required System.Windows.Media.Brush YandexChipBg { get; init; }
+        public required System.Windows.Media.Brush YandexChipBorder { get; init; }
+        public required System.Windows.Media.Brush YandexChipFg { get; init; }
         public required Visibility ExpandedVisibility { get; init; }
         public required IReadOnlyList<FolderDomainRow> DomainRows { get; init; }
+    }
+
+    public sealed class CleanRouteAppRow
+    {
+        public required string ExeName { get; init; }
+        public required string DisplayLabel { get; init; }
+        public required string TooltipText { get; init; }
+        public required bool IsEnabled { get; init; }
     }
 
     public sealed class SitePackRow
@@ -97,6 +110,7 @@ public partial class MainWindow : Window
     private readonly IFirewallManager _firewallManager;
     private readonly Action _exitApplication;
     private readonly System.Windows.Threading.DispatcherTimer _refreshDebounceTimer;
+    private readonly System.Windows.Threading.DispatcherTimer _logDebounceTimer;
 
     private DateTime _settingsUnlockedUntilUtc = DateTime.MinValue;
     private bool _allowRealClose;
@@ -104,6 +118,14 @@ public partial class MainWindow : Window
     private bool _updatingBrowserCombo;
     private bool _updatingVpnDelayCombo;
     private bool _refreshPending;
+    private bool _logRefreshPending;
+    private bool _browsersBound;
+    private string? _lastLogSignature;
+    private string? _lastAppsSignature;
+    private string? _lastVpnSignature;
+    private string? _lastCleanRouteSignature;
+    private string? _lastSitePacksSignature;
+    private string? _lastSiteFoldersSignature;
     private List<BrowserChoiceItem>? _cachedBrowsers;
     private ShieldVisualState? _lastWindowIconState;
     private readonly HashSet<string> _expandedFolderIds = new(StringComparer.OrdinalIgnoreCase);
@@ -194,7 +216,24 @@ public partial class MainWindow : Window
             }
         };
 
-        _daemon.ActivityLogged += _ => Dispatcher.BeginInvoke(ScheduleRefresh);
+        _logDebounceTimer = new System.Windows.Threading.DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(200)
+        };
+        _logDebounceTimer.Tick += (_, _) =>
+        {
+            _logDebounceTimer.Stop();
+            if (IsVisible && WindowState != WindowState.Minimized)
+            {
+                RefreshLogsOnly();
+            }
+            else
+            {
+                _logRefreshPending = true;
+            }
+        };
+
+        _daemon.ActivityLogged += _ => Dispatcher.BeginInvoke(ScheduleLogRefresh);
         _daemon.IpStatusUpdated += _ => Dispatcher.BeginInvoke(ScheduleRefresh);
         _daemon.StateChanged += () => Dispatcher.BeginInvoke(ScheduleRefresh);
 
@@ -280,6 +319,7 @@ public partial class MainWindow : Window
     public void ShowAndActivate()
     {
         _cachedBrowsers = null;
+        _browsersBound = false;
         if (!IsVisible)
         {
             Show();
@@ -300,9 +340,16 @@ public partial class MainWindow : Window
     protected override void OnStateChanged(EventArgs e)
     {
         base.OnStateChanged(e);
-        if (WindowState != WindowState.Minimized && IsVisible && _refreshPending)
+        if (WindowState != WindowState.Minimized && IsVisible)
         {
-            RefreshAll();
+            if (_refreshPending)
+            {
+                RefreshAll();
+            }
+            else if (_logRefreshPending)
+            {
+                RefreshLogsOnly();
+            }
         }
     }
 
@@ -317,6 +364,20 @@ public partial class MainWindow : Window
         if (!_refreshDebounceTimer.IsEnabled)
         {
             _refreshDebounceTimer.Start();
+        }
+    }
+
+    private void ScheduleLogRefresh()
+    {
+        if (!IsVisible || WindowState == WindowState.Minimized)
+        {
+            _logRefreshPending = true;
+            return;
+        }
+
+        if (!_logDebounceTimer.IsEnabled)
+        {
+            _logDebounceTimer.Start();
         }
     }
 
@@ -454,17 +515,14 @@ public partial class MainWindow : Window
         BlockDnsLeaksCheck.IsChecked = cfg.BlockDnsLeaks;
         MaskAppGeoCheck.IsChecked = cfg.MaskAppGeoAndWebRtc;
         ForceEnglishBrowserUiCheck.IsChecked = cfg.ForceEnglishBrowserUi;
+        SyncWindowsTimezoneCheck.IsChecked = cfg.SyncWindowsTimezoneToVpn;
+        QuietNotificationsCheck.IsChecked = cfg.QuietNotifications;
         KillOnIpMismatchCheck.IsChecked = cfg.KillRunningOnIpMismatch;
         AutoStartCheck.IsChecked = cfg.StartWithWindows;
 
         TabAppsCountText.Text = cfg.GuardedApps.Count(a => a.Enabled).ToString();
         TabVpnCountText.Text = cfg.VpnClients.Count(v => v.Enabled).ToString();
         TabSitesCountText.Text = cfg.GetEffectiveGuardedDomains().Count.ToString();
-
-        RefreshVpnDelayCombo(cfg);
-        RefreshBrowserComboAndLinkBadge(cfg);
-        RefreshGeoAndLeakAudit(cfg, isAdmin);
-        RefreshSiteGuardSection(cfg);
 
         // Window icon (only regenerate when state actually changes)
         ShieldVisualState visual = !cfg.ProtectionEnabled
@@ -476,117 +534,163 @@ public partial class MainWindow : Window
             _lastWindowIconState = visual;
         }
 
-        // Guarded Apps
-        IReadOnlyDictionary<string, DisarmedSession> sessions = _daemon.ActiveSessions;
-        GuardedAppsList.ItemsSource = cfg.GuardedApps.Select(a =>
+        if (TabProtectionRadio.IsChecked == true)
         {
-            string statusText;
-            System.Windows.Media.Brush bg;
-            System.Windows.Media.Brush fg;
-            bool fwBlocked = isAdmin && _firewallManager.IsBlocked(a.Id);
+            IReadOnlyDictionary<string, DisarmedSession> sessions = _daemon.ActiveSessions;
+            List<GuardedAppRow> appRows = cfg.GuardedApps.Select(a =>
+            {
+                string statusText;
+                System.Windows.Media.Brush bg;
+                System.Windows.Media.Brush fg;
+                bool fwBlocked = isAdmin && _firewallManager.IsBlocked(a.Id);
 
-            if (!cfg.ProtectionEnabled || !a.Enabled)
-            {
-                statusText = "Отключено";
-                bg = BrushSlateBg;
-                fg = BrushMutedText;
-            }
-            else if (sessions.TryGetValue(a.Id, out DisarmedSession? session))
-            {
-                if (session.BypassPinOnce)
+                if (!cfg.ProtectionEnabled || !a.Enabled)
                 {
-                    statusText = "Открыто по коду";
-                    bg = BrushGreenBg;
-                    fg = BrushGreenText;
+                    statusText = "Отключено";
+                    bg = BrushSlateBg;
+                    fg = BrushMutedText;
                 }
-                else if (session.RequiresRecheck || fwBlocked)
+                else if (sessions.TryGetValue(a.Id, out DisarmedSession? session))
                 {
-                    statusText = fwBlocked ? "В фоне • Сеть закрыта" : "Ждёт проверки IP";
+                    if (session.BypassPinOnce)
+                    {
+                        statusText = "Открыто по коду";
+                        bg = BrushGreenBg;
+                        fg = BrushGreenText;
+                    }
+                    else if (session.RequiresRecheck || fwBlocked)
+                    {
+                        statusText = fwBlocked ? "В фоне • Сеть закрыта" : "Ждёт проверки IP";
+                        bg = BrushAmberBg;
+                        fg = BrushAmberText;
+                    }
+                    else
+                    {
+                        statusText = "Открыто • IP подтверждён";
+                        bg = BrushGreenBg;
+                        fg = BrushGreenText;
+                    }
+                }
+                else if (!isAdmin)
+                {
+                    statusText = "Нужны права админа";
                     bg = BrushAmberBg;
                     fg = BrushAmberText;
                 }
+                else if (_ifeoManager.IsArmed(a.ExeName))
+                {
+                    statusText = fwBlocked ? "Под замком • Сеть закрыта" : "Под замком";
+                    bg = BrushBluePillBg;
+                    fg = BrushBluePillText;
+                }
                 else
                 {
-                    statusText = "Открыто • IP подтверждён";
+                    statusText = "Синхронизация...";
+                    bg = BrushAmberBg;
+                    fg = BrushAmberText;
+                }
+
+                return new GuardedAppRow
+                {
+                    Id = a.Id,
+                    DisplayName = a.DisplayName,
+                    KindLabel = a.KindLabel,
+                    PathLine = string.IsNullOrWhiteSpace(a.ExecutablePath) ? a.ExeName : $"{a.ExeName} • {a.ExecutablePath}",
+                    Enabled = a.Enabled,
+                    StatusText = statusText,
+                    StatusBg = bg,
+                    StatusFg = fg,
+                    IconSource = AppIconExtractor.GetIcon(a)
+                };
+            }).ToList();
+
+            string appsSig = string.Join(";", appRows.Select(r => $"{r.Id}:{r.DisplayName}:{r.Enabled}:{r.StatusText}"));
+            if (!string.Equals(_lastAppsSignature, appsSig, StringComparison.Ordinal))
+            {
+                _lastAppsSignature = appsSig;
+                GuardedAppsList.ItemsSource = appRows;
+            }
+        }
+
+        if (TabVpnIsolationRadio.IsChecked == true)
+        {
+            RefreshVpnDelayCombo(cfg);
+            RefreshBrowserComboAndLinkBadge(cfg);
+            RefreshGeoAndLeakAudit(cfg, isAdmin);
+
+            HashSet<string> runningNow = WindowsProcessInspector.GetRunningProcessNamesFast();
+            List<VpnClientRow> vpnRows = cfg.VpnClients.Select(v =>
+            {
+                string exeKey = Path.GetFileName(v.ExeName.Trim());
+                bool running = !string.IsNullOrWhiteSpace(exeKey) && runningNow.Contains(exeKey);
+                string statusText;
+                System.Windows.Media.Brush bg;
+                System.Windows.Media.Brush fg;
+
+                if (!cfg.ProtectionEnabled || !cfg.VpnGuardEnabled || !v.Enabled)
+                {
+                    statusText = "Пауза";
+                    bg = BrushSlateBg;
+                    fg = BrushMutedText;
+                }
+                else if (running)
+                {
+                    statusText = "Щит активен • Запущен";
                     bg = BrushGreenBg;
                     fg = BrushGreenText;
                 }
-            }
-            else if (!isAdmin)
-            {
-                statusText = "Нужны права админа";
-                bg = BrushAmberBg;
-                fg = BrushAmberText;
-            }
-            else if (_ifeoManager.IsArmed(a.ExeName))
-            {
-                statusText = fwBlocked ? "Под замком • Сеть закрыта" : "Под замком";
-                bg = BrushBluePillBg;
-                fg = BrushBluePillText;
-            }
-            else
-            {
-                statusText = "Синхронизация...";
-                bg = BrushAmberBg;
-                fg = BrushAmberText;
-            }
+                else
+                {
+                    statusText = "Ожидает запуска";
+                    bg = BrushBluePillBg;
+                    fg = BrushBluePillText;
+                }
 
-            return new GuardedAppRow
-            {
-                Id = a.Id,
-                DisplayName = a.DisplayName,
-                KindLabel = a.KindLabel,
-                PathLine = string.IsNullOrWhiteSpace(a.ExecutablePath) ? a.ExeName : $"{a.ExeName} • {a.ExecutablePath}",
-                Enabled = a.Enabled,
-                StatusText = statusText,
-                StatusBg = bg,
-                StatusFg = fg,
-                IconSource = AppIconExtractor.GetIcon(a)
-            };
-        }).ToList();
+                return new VpnClientRow
+                {
+                    Id = v.Id,
+                    DisplayName = v.DisplayName,
+                    Subtitle = string.IsNullOrWhiteSpace(v.ExecutablePath) ? v.ExeName : $"{v.ExeName} • {v.ExecutablePath}",
+                    Enabled = v.Enabled,
+                    StatusText = statusText,
+                    StatusBg = bg,
+                    StatusFg = fg,
+                    IconSource = AppIconExtractor.GetIcon(v)
+                };
+            }).ToList();
 
-        // VPN Clients
-        VpnClientsList.ItemsSource = cfg.VpnClients.Select(v =>
+            string vpnSig = string.Join(";", vpnRows.Select(r => $"{r.Id}:{r.DisplayName}:{r.Enabled}:{r.StatusText}"));
+            if (!string.Equals(_lastVpnSignature, vpnSig, StringComparison.Ordinal))
+            {
+                _lastVpnSignature = vpnSig;
+                VpnClientsList.ItemsSource = vpnRows;
+            }
+        }
+
+        if (TabSitesRadio.IsChecked == true)
         {
-            bool running = IsProcessRunningSafe(v.ExeName);
-            string statusText;
-            System.Windows.Media.Brush bg;
-            System.Windows.Media.Brush fg;
+            RefreshSiteGuardSection(cfg);
+        }
 
-            if (!cfg.ProtectionEnabled || !cfg.VpnGuardEnabled || !v.Enabled)
-            {
-                statusText = "Пауза";
-                bg = BrushSlateBg;
-                fg = BrushMutedText;
-            }
-            else if (running)
-            {
-                statusText = "Щит активен • Запущен";
-                bg = BrushGreenBg;
-                fg = BrushGreenText;
-            }
-            else
-            {
-                statusText = "Ожидает запуска";
-                bg = BrushBluePillBg;
-                fg = BrushBluePillText;
-            }
+        RefreshLogsOnly();
+    }
 
-            return new VpnClientRow
-            {
-                Id = v.Id,
-                DisplayName = v.DisplayName,
-                Subtitle = string.IsNullOrWhiteSpace(v.ExecutablePath) ? v.ExeName : $"{v.ExeName} • {v.ExecutablePath}",
-                Enabled = v.Enabled,
-                StatusText = statusText,
-                StatusBg = bg,
-                StatusFg = fg,
-                IconSource = AppIconExtractor.GetIcon(v)
-            };
-        }).ToList();
+    private void RefreshLogsOnly()
+    {
+        _logRefreshPending = false;
+        _logDebounceTimer.Stop();
 
-        // Logs
-        ActivityLogList.ItemsSource = _daemon.Logs.Select(l => new LogRow
+        IReadOnlyList<ActivityLogEntry> logs = _daemon.Logs;
+        string sig = logs.Count == 0
+            ? "0"
+            : $"{logs.Count}|{logs[0].TimeText}|{logs[0].Message}";
+        if (string.Equals(_lastLogSignature, sig, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastLogSignature = sig;
+        ActivityLogList.ItemsSource = logs.Select(l => new LogRow
         {
             TimeText = l.TimeText,
             Message = l.Message,
@@ -979,6 +1083,108 @@ public partial class MainWindow : Window
         RefreshAll();
     }
 
+    private async void SyncWindowsTimezoneCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = SyncWindowsTimezoneCheck.IsChecked == true;
+        if (desired && !EnsureAdminOrWarn())
+        {
+            SyncWindowsTimezoneCheck.IsChecked = false;
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        cfg.SyncWindowsTimezoneToVpn = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void QuietNotificationsCheck_Click(object sender, RoutedEventArgs e)
+    {
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        cfg.QuietNotifications = QuietNotificationsCheck.IsChecked == true;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void RunFullSecurityAudit_Click(object sender, RoutedEventArgs e)
+    {
+        (bool ok, int _, int _, string summary) = await _daemon.RunFullSecurityAuditAsync();
+        System.Windows.MessageBox.Show(
+            this,
+            summary,
+            "IpGuard (by frost) — Полный аудит защиты",
+            MessageBoxButton.OK,
+            ok ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        RefreshAll();
+    }
+
+    private async void CleanRouteAppToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.CheckBox cb || cb.Tag is not string exeName)
+        {
+            return;
+        }
+
+        bool desired = cb.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (!desired && cfg.ProtectionEnabled &&
+            (string.Equals(exeName, "Claude.exe", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(exeName, "ChatGPT.exe", StringComparison.OrdinalIgnoreCase)) &&
+            !EnsureAuthorizedForSensitiveChange($"Отключение маршрутизации ссылок из {exeName} в чистый браузер."))
+        {
+            RefreshAll();
+            return;
+        }
+
+        cfg.CleanBrowserSourceApps.RemoveAll(x => string.Equals(Path.GetFileName(x.Trim()), exeName, StringComparison.OrdinalIgnoreCase));
+        if (string.Equals(exeName, "ChatGPT.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            cfg.CleanBrowserSourceApps.RemoveAll(x => string.Equals(Path.GetFileName(x.Trim()), "Codex.exe", StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (desired)
+        {
+            cfg.CleanBrowserSourceApps.Add(exeName);
+            if (string.Equals(exeName, "ChatGPT.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                cfg.CleanBrowserSourceApps.Add("Codex.exe");
+            }
+        }
+
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void AddCleanRouteApp_Click(object sender, RoutedEventArgs e)
+    {
+        Microsoft.Win32.OpenFileDialog dlg = new()
+        {
+            Title = "Выберите приложение (.exe), ссылки из которого должны открываться в чистом браузере",
+            Filter = "Программы (*.exe)|*.exe",
+            CheckFileExists = true
+        };
+
+        if (dlg.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dlg.FileName))
+        {
+            return;
+        }
+
+        string exeName = Path.GetFileName(dlg.FileName);
+        if (IfeoManager.IsProtectedSystemExe(exeName))
+        {
+            System.Windows.MessageBox.Show(this, $"Системный процесс {exeName} нельзя добавить в список маршрутизации.", "IpGuard", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (!cfg.CleanBrowserSourceApps.Any(x => string.Equals(Path.GetFileName(x.Trim()), exeName, StringComparison.OrdinalIgnoreCase)))
+        {
+            cfg.CleanBrowserSourceApps.Add(exeName);
+            await _daemon.ApplyConfigAsync(cfg);
+            RefreshAll();
+        }
+    }
+
     private async void PreferredBrowserCombo_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
         if (_updatingBrowserCombo || PreferredBrowserCombo.SelectedItem is not BrowserChoiceItem item)
@@ -995,6 +1201,80 @@ public partial class MainWindow : Window
         cfg.PreferredLinkBrowserPath = item.ExePath;
         await _daemon.ApplyConfigAsync(cfg);
         RefreshAll();
+    }
+
+    private async void ProtectedSitesBrowserCombo_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (_updatingBrowserCombo || ProtectedSitesBrowserCombo.SelectedItem is not BrowserChoiceItem item)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (string.Equals(cfg.ProtectedSitesBrowserPath, item.ExePath, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        cfg.ProtectedSitesBrowserPath = item.ExePath;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void UseIsolatedProfileCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = UseIsolatedProfileCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Отключение изолированного профиля для ИИ."))
+        {
+            RefreshAll();
+            return;
+        }
+
+        cfg.UseIsolatedProfileForProtectedSites = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void BlockYandexForProtectedSitesCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = BlockYandexForProtectedSitesCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Разрешение защищённых сайтов внутри Яндекс Браузера."))
+        {
+            RefreshAll();
+            return;
+        }
+
+        cfg.BlockProtectedSitesInYandexBrowser = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void OpenCleanAiBrowser_Click(object sender, RoutedEventArgs e)
+    {
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        string targetUrl = "https://claude.ai";
+        SiteFolder? enabledFolder = cfg.SiteFolders.FirstOrDefault(f => f.Enabled && f.Domains.Count > 0);
+        if (enabledFolder is not null)
+        {
+            string? firstDomain = enabledFolder.Domains.FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(firstDomain))
+            {
+                targetUrl = $"https://{firstDomain}";
+            }
+        }
+
+        (bool launched, string? err, _) = await _daemon.TryLaunchCleanAiBrowserForUrlAsync(targetUrl);
+        if (!launched)
+        {
+            System.Windows.MessageBox.Show(
+                this,
+                err ?? "Не удалось открыть чистый браузер: сначала подтвердите разрешённый IP.",
+                "IpGuard (by frost)",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
     }
 
     private void ConfigureLinkHandler_Click(object sender, RoutedEventArgs e)
@@ -1032,11 +1312,34 @@ public partial class MainWindow : Window
                 });
             }
 
-            PreferredBrowserCombo.ItemsSource = browsers;
+            List<BrowserChoiceItem> cleanBrowsers = browsers
+                .Where(b => !ProcessLauncher.IsYandexBrowserExe(b.ExePath))
+                .ToList();
+            if (cleanBrowsers.Count == 0)
+            {
+                cleanBrowsers = browsers;
+            }
+
+            if (!_browsersBound)
+            {
+                PreferredBrowserCombo.ItemsSource = browsers;
+                ProtectedSitesBrowserCombo.ItemsSource = cleanBrowsers;
+                _browsersBound = true;
+            }
+
             BrowserChoiceItem? selected = browsers.FirstOrDefault(b =>
                 string.Equals(b.ExePath, cfg.PreferredLinkBrowserPath, StringComparison.OrdinalIgnoreCase))
                 ?? browsers.FirstOrDefault();
             PreferredBrowserCombo.SelectedItem = selected;
+
+            BrowserChoiceItem? selectedClean = cleanBrowsers.FirstOrDefault(b =>
+                string.Equals(b.ExePath, cfg.ProtectedSitesBrowserPath, StringComparison.OrdinalIgnoreCase))
+                ?? cleanBrowsers.FirstOrDefault();
+            ProtectedSitesBrowserCombo.SelectedItem = selectedClean;
+
+            UseIsolatedProfileCheck.IsChecked = cfg.UseIsolatedProfileForProtectedSites;
+            BlockYandexForProtectedSitesCheck.IsChecked = cfg.BlockProtectedSitesInYandexBrowser;
+            RefreshCleanRouteAppsControl(cfg);
 
             bool isDefault = LinkHandlerRegistrar.IsDefaultHttpAndHttpsHandler();
             if (isDefault)
@@ -1091,13 +1394,64 @@ public partial class MainWindow : Window
         SetAuditPill(AuditFirewallBox, AuditFirewallText, fwIsoOk ? "LAN/IPv6: Закрыто" : "LAN/IPv6: Ожидает", fwIsoOk);
         SetAuditPill(AuditDnsBox, AuditDnsText, dnsOk ? "DNS SMHNR: Закрыт" : "DNS SMHNR: Выкл", dnsOk);
         SetAuditPill(AuditConsentBox, AuditConsentText, sensorsOk ? "Сенсоры/Geo: Deny" : "Сенсоры/Geo: Выкл", sensorsOk);
+        string tzLabel = cfg.SyncWindowsTimezoneToVpn ? "Пояс OS+App" : "Пояс";
         SetAuditPill(
             AuditTimezoneBox,
             AuditTimezoneText,
             appTzOk && !string.IsNullOrWhiteSpace(tz)
-                ? $"Пояс: {tz}"
-                : (appTzOk ? "Пояс: В программах" : "Пояс: Выкл"),
+                ? $"{tzLabel}: {tz}"
+                : (appTzOk ? $"{tzLabel}: В программах" : "Пояс: Выкл"),
             appTzOk);
+    }
+
+    private void RefreshCleanRouteAppsControl(GuardConfig cfg)
+    {
+        List<(string Exe, string Label)> candidates =
+        [
+            ("Claude.exe", "Claude"),
+            ("ChatGPT.exe", "ChatGPT")
+        ];
+
+        foreach (GuardedApp app in cfg.GuardedApps)
+        {
+            string exe = Path.GetFileName(app.ExeName.Trim());
+            if (!string.IsNullOrWhiteSpace(exe) &&
+                !candidates.Any(c => string.Equals(c.Exe, exe, StringComparison.OrdinalIgnoreCase)) &&
+                !ProcessLauncher.IsYandexBrowserExe(exe))
+            {
+                candidates.Add((exe, app.DisplayName));
+            }
+        }
+
+        foreach (string rawExe in cfg.CleanBrowserSourceApps)
+        {
+            string exe = Path.GetFileName(rawExe.Trim());
+            if (string.IsNullOrWhiteSpace(exe) ||
+                string.Equals(exe, "Codex.exe", StringComparison.OrdinalIgnoreCase) ||
+                candidates.Any(c => string.Equals(c.Exe, exe, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            candidates.Add((exe, Path.GetFileNameWithoutExtension(exe)));
+        }
+
+        List<CleanRouteAppRow> cleanRows = candidates
+            .Select(c => new CleanRouteAppRow
+            {
+                ExeName = c.Exe,
+                DisplayLabel = c.Label,
+                TooltipText = $"Все ссылки, открытые из {c.Exe}, пойдут в чистый браузер.",
+                IsEnabled = GuardDaemon.IsCleanBrowserSourceApp(c.Exe, cfg.CleanBrowserSourceApps)
+            })
+            .ToList();
+
+        string sig = string.Join(";", cleanRows.Select(r => $"{r.ExeName}:{r.DisplayLabel}:{r.IsEnabled}"));
+        if (!string.Equals(_lastCleanRouteSignature, sig, StringComparison.Ordinal))
+        {
+            _lastCleanRouteSignature = sig;
+            CleanRouteAppsControl.ItemsSource = cleanRows;
+        }
     }
 
     private static void SetAuditPill(System.Windows.Controls.Border box, System.Windows.Controls.TextBlock text, string label, bool ok)
@@ -1132,6 +1486,7 @@ public partial class MainWindow : Window
         TabProtectionPanel.Visibility = TabProtectionRadio.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         TabVpnIsolationPanel.Visibility = TabVpnIsolationRadio.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         TabSitesPanel.Visibility = TabSitesRadio.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        RefreshAll();
     }
 
     private void RefreshSiteGuardSection(GuardConfig cfg)
@@ -1173,7 +1528,7 @@ public partial class MainWindow : Window
             SiteGuardStatusText.Foreground = BrushGreenText;
         }
 
-        SitePacksControl.ItemsSource = SiteGuardProxy.BuiltInPacks.Select(pack =>
+        List<SitePackRow> packRows = SiteGuardProxy.BuiltInPacks.Select(pack =>
         {
             bool complete = folders.Any(f =>
                 string.Equals(f.BuiltInPackId, pack.Id, StringComparison.OrdinalIgnoreCase) &&
@@ -1191,7 +1546,14 @@ public partial class MainWindow : Window
             };
         }).ToList();
 
-        SiteFoldersList.ItemsSource = folders.Select(folder =>
+        string packsSig = string.Join(";", packRows.Select(p => $"{p.Id}:{p.ButtonText}"));
+        if (!string.Equals(_lastSitePacksSignature, packsSig, StringComparison.Ordinal))
+        {
+            _lastSitePacksSignature = packsSig;
+            SitePacksControl.ItemsSource = packRows;
+        }
+
+        List<SiteFolderRow> folderRows = folders.Select(folder =>
         {
             bool expanded = _expandedFolderIds.Contains(folder.Id);
             bool folderActive = cfg.ProtectionEnabled && cfg.SiteGuardEnabled && folder.Enabled;
@@ -1262,6 +1624,7 @@ public partial class MainWindow : Window
                 };
             }).ToList();
 
+            bool yandexBlocked = cfg.BlockProtectedSitesInYandexBrowser && folder.BlockInYandexBrowser;
             return new SiteFolderRow
             {
                 Id = folder.Id,
@@ -1273,10 +1636,24 @@ public partial class MainWindow : Window
                 StatusText = folderStatus,
                 StatusBg = fBg,
                 StatusFg = fFg,
+                BlockInYandexBrowser = folder.BlockInYandexBrowser,
+                YandexChipText = folder.BlockInYandexBrowser ? "Без Яндекса: ВКЛ" : "Без Яндекса: выкл",
+                YandexChipBg = yandexBlocked ? BrushAmberBg : BrushDarkAuditBg,
+                YandexChipBorder = yandexBlocked ? BrushAmberBorder : BrushDarkAuditBorder,
+                YandexChipFg = yandexBlocked ? BrushAmberText : BrushMutedText,
                 ExpandedVisibility = expanded ? Visibility.Visible : Visibility.Collapsed,
                 DomainRows = domainRows
             };
         }).ToList();
+
+        string foldersSig = string.Join("|", folderRows.Select(f =>
+            $"{f.Id}:{f.Name}:{f.Enabled}:{f.BlockInYandexBrowser}:{f.ChevronText}:{f.StatusText}:" +
+            string.Join(",", f.DomainRows.Select(d => $"{d.Domain}={d.StatusText}"))));
+        if (!string.Equals(_lastSiteFoldersSignature, foldersSig, StringComparison.Ordinal))
+        {
+            _lastSiteFoldersSignature = foldersSig;
+            SiteFoldersList.ItemsSource = folderRows;
+        }
     }
 
     private static void EnsureFoldersInitialized(GuardConfig cfg)
@@ -1472,6 +1849,32 @@ public partial class MainWindow : Window
         RefreshAll();
     }
 
+    private async void SiteFolderYandexToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string folderId)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        EnsureFoldersInitialized(cfg);
+        SiteFolder? folder = cfg.SiteFolders.FirstOrDefault(f => string.Equals(f.Id, folderId, StringComparison.OrdinalIgnoreCase));
+        if (folder is null)
+        {
+            return;
+        }
+
+        if (folder.BlockInYandexBrowser && cfg.ProtectionEnabled &&
+            !EnsureAuthorizedForSensitiveChange($"Разрешение папки «{folder.Name}» внутри Яндекс Браузера."))
+        {
+            return;
+        }
+
+        folder.BlockInYandexBrowser = !folder.BlockInYandexBrowser;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
     private async void RemoveSiteFolder_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string folderId)
@@ -1659,6 +2062,7 @@ public partial class MainWindow : Window
                 Name = pack.Label,
                 BuiltInPackId = pack.Id,
                 Enabled = true,
+                BlockInYandexBrowser = string.Equals(pack.Id, "claude", StringComparison.OrdinalIgnoreCase),
                 Domains = [.. pack.Domains]
             };
             cfg.SiteFolders.Add(folder);
@@ -1706,12 +2110,28 @@ public partial class MainWindow : Window
         GuardConfig cfg = _daemon.ConfigSnapshot;
         AddAppDialog dlg = AddAppDialog.ForVpnClients(cfg.VpnClients);
         dlg.Owner = this;
-        if (dlg.ShowDialog() != true || dlg.SelectedVpnClient is null)
+        if (dlg.ShowDialog() != true || dlg.SelectedVpnClients.Count == 0)
         {
             return;
         }
 
-        cfg.VpnClients.Add(dlg.SelectedVpnClient);
+        bool anyAdded = false;
+        foreach (VpnClientApp vpn in dlg.SelectedVpnClients)
+        {
+            if (cfg.VpnClients.Any(v => string.Equals(v.ExeName, vpn.ExeName, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            cfg.VpnClients.Add(vpn);
+            anyAdded = true;
+        }
+
+        if (!anyAdded)
+        {
+            return;
+        }
+
         await _daemon.ApplyConfigAsync(cfg);
         RefreshAll();
     }
@@ -1775,34 +2195,6 @@ public partial class MainWindow : Window
             ? $"Удалено записей автозагрузки: {res.RemovedCount}\n• {string.Join("\n• ", res.RemovedDescriptions)}"
             : "Активных записей автозагрузки у защищённых программ не найдено.";
         System.Windows.MessageBox.Show(this, msg, "IpGuard — Автозагрузка", MessageBoxButton.OK, MessageBoxImage.Information);
-    }
-
-    private static bool IsProcessRunningSafe(string exeName)
-    {
-        if (string.IsNullOrWhiteSpace(exeName))
-        {
-            return false;
-        }
-
-        try
-        {
-            Process[] procs = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(exeName));
-            try
-            {
-                return procs.Length > 0;
-            }
-            finally
-            {
-                foreach (Process p in procs)
-                {
-                    p.Dispose();
-                }
-            }
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     private async void KillOnIpMismatchCheck_Click(object sender, RoutedEventArgs e)
@@ -1869,23 +2261,45 @@ public partial class MainWindow : Window
     {
         GuardConfig cfg = _daemon.ConfigSnapshot;
         AddAppDialog dlg = new(cfg.GuardedApps) { Owner = this };
-        if (dlg.ShowDialog() != true || dlg.SelectedApp is null)
+        if (dlg.ShowDialog() != true || dlg.SelectedApps.Count == 0)
         {
             return;
         }
 
-        if (cfg.VpnClients.Any(v => string.Equals(v.ExeName, dlg.SelectedApp.ExeName, StringComparison.OrdinalIgnoreCase)))
+        List<string> skippedVpnConflict = [];
+        bool anyAdded = false;
+        foreach (GuardedApp app in dlg.SelectedApps)
+        {
+            if (cfg.VpnClients.Any(v => string.Equals(v.ExeName, app.ExeName, StringComparison.OrdinalIgnoreCase)))
+            {
+                skippedVpnConflict.Add(app.DisplayName);
+                continue;
+            }
+
+            if (cfg.GuardedApps.Any(a => string.Equals(a.ExeName, app.ExeName, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            cfg.GuardedApps.Add(app);
+            anyAdded = true;
+        }
+
+        if (skippedVpnConflict.Count > 0)
         {
             System.Windows.MessageBox.Show(
                 this,
-                $"{dlg.SelectedApp.DisplayName} уже добавлен как VPN-клиент. Нельзя блокировать сам VPN как обычное приложение.",
+                $"{string.Join(", ", skippedVpnConflict)} уже добавлено как VPN-клиент. Нельзя блокировать сам VPN как обычное приложение.",
                 "IpGuard",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
+        }
+
+        if (!anyAdded)
+        {
             return;
         }
 
-        cfg.GuardedApps.Add(dlg.SelectedApp);
         await _daemon.ApplyConfigAsync(cfg);
         RefreshAll();
     }

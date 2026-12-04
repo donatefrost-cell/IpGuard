@@ -20,16 +20,17 @@ public sealed class ProcessLauncherAndLinkTests
     [Fact]
     public void ApplyChromiumHardeningArgs_PreservesRussianUiByDefaultAndWebRtcBlocksCleanly()
     {
-        // Default: WebRTC masked, Russian UI untouched (--lang=en-US NOT added)
+        // Default: WebRTC masked + QUIC disabled, Russian UI untouched (--lang=en-US NOT added)
         string chromeRu = ProcessLauncher.ApplyChromiumHardeningArgs(
             "chrome.exe",
-            "--single-argument \"https://example.com\"",
+            "-- \"https://example.com\"",
             maskLocaleAndWebRtc: true,
             forceEnglishUi: false);
 
-        Assert.StartsWith("--force-webrtc-ip-handling-policy=disable_non_proxied_udp ", chromeRu);
+        Assert.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", chromeRu);
+        Assert.Contains("--disable-quic", chromeRu);
         Assert.DoesNotContain("--lang=", chromeRu);
-        Assert.EndsWith("--single-argument \"https://example.com\"", chromeRu);
+        Assert.EndsWith("-- \"https://example.com\"", chromeRu);
 
         // Optional ForceEnglishBrowserUi adds --lang=en-US
         string claudeEn = ProcessLauncher.ApplyChromiumHardeningArgs(
@@ -39,6 +40,7 @@ public sealed class ProcessLauncherAndLinkTests
             forceEnglishUi: true);
         Assert.Contains("--lang=en-US", claudeEn);
         Assert.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", claudeEn);
+        Assert.Contains("--disable-quic", claudeEn);
 
         // Non-Chromium apps must keep their original CLI flags untouched
         string tgArgs = ProcessLauncher.ApplyChromiumHardeningArgs(
@@ -103,5 +105,107 @@ public sealed class ProcessLauncherAndLinkTests
                 Directory.Delete(tempRoot, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    public void ApplyChromiumHardeningArgs_InjectsUserDataDirAndRecognizesYandexBrowser()
+    {
+        Assert.True(ProcessLauncher.IsYandexBrowserExe("browser.exe"));
+        Assert.True(ProcessLauncher.IsYandexBrowserExe(@"C:\Users\alice\AppData\Local\Yandex\YandexBrowser\Application\browser.exe"));
+        Assert.False(ProcessLauncher.IsYandexBrowserExe(@"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+
+        string tempProfile = Path.Combine(Path.GetTempPath(), $"IpGuard_ProfileTest_{Guid.NewGuid():N}");
+        try
+        {
+            string args = ProcessLauncher.ApplyChromiumHardeningArgs(
+                "chrome.exe",
+                "\"https://claude.ai\"",
+                maskLocaleAndWebRtc: true,
+                forceEnglishUi: true,
+                userDataDir: tempProfile);
+
+            Assert.Contains($"--user-data-dir=\"{tempProfile}\"", args);
+            Assert.Contains("--no-first-run", args);
+            Assert.Contains("--no-default-browser-check", args);
+            Assert.Contains("--lang=en-US", args);
+            Assert.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", args);
+            Assert.EndsWith("\"https://claude.ai\"", args);
+            Assert.True(Directory.Exists(tempProfile));
+        }
+        finally
+        {
+            if (Directory.Exists(tempProfile))
+            {
+                Directory.Delete(tempProfile, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void SanitizeExternalUrl_AcceptsHttpHttpsAndRejectsUnsafeSchemesOrFlags()
+    {
+        Assert.Equal("https://youtu.be/test?a=1", ProcessLauncher.SanitizeExternalUrl("  \"https://youtu.be/test?a=1\"  "));
+        Assert.Equal("http://example.org/a%20b/%22c%22", ProcessLauncher.SanitizeExternalUrl("http://example.org/a b/\"c\""));
+        Assert.Null(ProcessLauncher.SanitizeExternalUrl("javascript:alert(1)"));
+        Assert.Null(ProcessLauncher.SanitizeExternalUrl("file:///C:/Windows/System32/cmd.exe"));
+        Assert.Null(ProcessLauncher.SanitizeExternalUrl("--proxy-server=1.2.3.4:8080"));
+        Assert.Null(ProcessLauncher.SanitizeExternalUrl("   "));
+    }
+
+    [Fact]
+    public void BuildBrowserLaunchArgs_HandlesChromeYandexAndFirefoxIsolatedProfiles()
+    {
+        // Chrome and Yandex must NEVER receive `--single-argument "..."` (which turns into http://&quot;https//...)
+        string chromeDirect = ProcessLauncher.BuildBrowserLaunchArgs("chrome.exe", "https://claude.ai/new", userDataDir: null);
+        Assert.Equal("-- \"https://claude.ai/new\"", chromeDirect);
+        Assert.DoesNotContain("--single-argument", chromeDirect);
+
+        string yandexDirect = ProcessLauncher.BuildBrowserLaunchArgs("browser.exe", "https://youtu.be/abc", userDataDir: null);
+        Assert.Equal("-- \"https://youtu.be/abc\"", yandexDirect);
+        Assert.DoesNotContain("--single-argument", yandexDirect);
+
+        Assert.Equal(
+            "-- \"https://claude.ai/new\"",
+            ProcessLauncher.BuildBrowserLaunchArgs("chrome.exe", "https://claude.ai/new", @"C:\Temp\AiProfile"));
+
+        Assert.Equal(
+            "-new-tab \"https://claude.ai/new\"",
+            ProcessLauncher.BuildBrowserLaunchArgs("firefox.exe", "https://claude.ai/new", userDataDir: null));
+
+        string ffProfile = Path.Combine(Path.GetTempPath(), $"IpGuard_FfProfile_{Guid.NewGuid():N}");
+        try
+        {
+            string ffArgs = ProcessLauncher.BuildBrowserLaunchArgs("firefox.exe", "https://claude.ai/new", ffProfile);
+            Assert.Equal($"-no-remote -profile \"{ffProfile}\" \"https://claude.ai/new\"", ffArgs);
+            Assert.True(Directory.Exists(ffProfile));
+        }
+        finally
+        {
+            if (Directory.Exists(ffProfile))
+            {
+                Directory.Delete(ffProfile, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void BuildUnicodeEnvironmentBlock_EncodesTzAndIcuTimezoneDirAsUtf16Le()
+    {
+        Dictionary<string, string?> env = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["TZ"] = "Europe/Amsterdam",
+            ["ICU_TIMEZONE_FILES_DIR"] = @"C:\ProgramData\IpGuardTz\Europe_Amsterdam"
+        };
+
+        byte[] block = ProcessLauncher.BuildUnicodeEnvironmentBlock(env);
+        Assert.True(block.Length >= 4);
+        Assert.Equal(0, block[^1]);
+        Assert.Equal(0, block[^2]);
+        Assert.Equal(0, block[^3]);
+        Assert.Equal(0, block[^4]);
+
+        string decoded = System.Text.Encoding.Unicode.GetString(block);
+        Assert.Contains("TZ=Europe/Amsterdam\0", decoded, StringComparison.Ordinal);
+        Assert.Contains("ICU_TIMEZONE_FILES_DIR=C:\\ProgramData\\IpGuardTz\\Europe_Amsterdam\0", decoded, StringComparison.Ordinal);
     }
 }

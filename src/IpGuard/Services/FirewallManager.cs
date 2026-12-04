@@ -37,9 +37,20 @@ public sealed class WindowsFirewallManager : IFirewallManager
     private readonly object _sync = new();
     private readonly Dictionary<string, bool> _ruleStateCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _appliedRuleSignatures = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<bool>? _hasNonVpnIpv6Override;
     private static readonly object VpnAddrCacheLock = new();
     private static long _vpnAddrCacheExpireTicks;
     private static IReadOnlyCollection<IPAddress>? _cachedVpnAddresses;
+    private static bool _cachedHasNonVpnRoutableIpv6;
+
+    public WindowsFirewallManager()
+    {
+    }
+
+    internal WindowsFirewallManager(Func<bool> hasNonVpnIpv6Override)
+    {
+        _hasNonVpnIpv6Override = hasNonVpnIpv6Override;
+    }
 
     public static string BuildRuleName(string appId) => $"{RulePrefix}{appId}";
     public static string BuildIsoLanRuleName(string appId) => $"{IsoLanRulePrefix}{appId}";
@@ -204,7 +215,8 @@ public sealed class WindowsFirewallManager : IFirewallManager
 
             string ipv6RuleName = BuildIsoIpv6RuleName(app.Id);
             string ipv6InRuleName = BuildIsoIpv6InRuleName(app.Id);
-            if (blockIpv6)
+            bool shouldBlockIpv6 = blockIpv6 && (_hasNonVpnIpv6Override?.Invoke() ?? HasNonVpnRoutableIpv6Cached());
+            if (shouldBlockIpv6)
             {
                 UpsertBlockRule(
                     policy,
@@ -302,28 +314,72 @@ public sealed class WindowsFirewallManager : IFirewallManager
 
     private static IReadOnlyCollection<IPAddress> DiscoverActiveVpnAddressesCached()
     {
+        RefreshNetworkAddressCacheIfNeeded();
+        lock (VpnAddrCacheLock)
+        {
+            return _cachedVpnAddresses ?? [];
+        }
+    }
+
+    private static bool HasNonVpnRoutableIpv6Cached()
+    {
+        RefreshNetworkAddressCacheIfNeeded();
+        lock (VpnAddrCacheLock)
+        {
+            return _cachedHasNonVpnRoutableIpv6;
+        }
+    }
+
+    private static void RefreshNetworkAddressCacheIfNeeded()
+    {
         long nowTicks = DateTime.UtcNow.Ticks;
         lock (VpnAddrCacheLock)
         {
             if (_cachedVpnAddresses is not null && nowTicks < _vpnAddrCacheExpireTicks)
             {
-                return _cachedVpnAddresses;
+                return;
             }
         }
 
-        IReadOnlyCollection<IPAddress> fresh = DiscoverActiveVpnAddresses();
+        (IReadOnlyCollection<IPAddress> vpnAddresses, bool hasNonVpnRoutableIpv6) = InspectNetworkInterfaces();
         lock (VpnAddrCacheLock)
         {
-            _cachedVpnAddresses = fresh;
-            _vpnAddrCacheExpireTicks = nowTicks + TimeSpan.FromSeconds(2).Ticks;
+            _cachedVpnAddresses = vpnAddresses;
+            _cachedHasNonVpnRoutableIpv6 = hasNonVpnRoutableIpv6;
+            _vpnAddrCacheExpireTicks = DateTime.UtcNow.Ticks + TimeSpan.FromSeconds(2).Ticks;
         }
-
-        return fresh;
     }
 
-    public static IReadOnlyCollection<IPAddress> DiscoverActiveVpnAddresses()
+    public static bool HasNonVpnRoutableIpv6(IEnumerable<IPAddress> nonVpnAddresses)
     {
-        List<IPAddress> results = [];
+        foreach (IPAddress ip in nonVpnAddresses)
+        {
+            if (ip.AddressFamily != AddressFamily.InterNetworkV6 ||
+                IPAddress.IsLoopback(ip) ||
+                ip.IsIPv6LinkLocal ||
+                ip.IsIPv6Multicast ||
+                ip.IsIPv4MappedToIPv6)
+            {
+                continue;
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    public static IReadOnlyCollection<IPAddress> DiscoverActiveVpnAddresses() =>
+        InspectNetworkInterfacesWithDetails().VpnAddresses;
+
+    public static IReadOnlyCollection<IPAddress> DiscoverNonVpnAddresses() =>
+        InspectNetworkInterfacesWithDetails().NonVpnAddresses;
+
+    private static (IReadOnlyCollection<IPAddress> VpnAddresses, IReadOnlyCollection<IPAddress> NonVpnAddresses, bool HasNonVpnRoutableIpv6)
+        InspectNetworkInterfacesWithDetails()
+    {
+        List<IPAddress> vpnAddresses = [];
+        List<IPAddress> nonVpnAddresses = [];
         try
         {
             foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
@@ -342,44 +398,51 @@ public sealed class WindowsFirewallManager : IFirewallManager
                     continue;
                 }
 
-                bool looksLikeVpn = ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
-                                    ni.NetworkInterfaceType == NetworkInterfaceType.Ppp ||
-                                    label.Contains("VPN", StringComparison.OrdinalIgnoreCase) ||
-                                    label.Contains("Amnezia", StringComparison.OrdinalIgnoreCase) ||
-                                    label.Contains("WireGuard", StringComparison.OrdinalIgnoreCase) ||
-                                    label.Contains("Wintun", StringComparison.OrdinalIgnoreCase) ||
-                                    label.Contains("TAP", StringComparison.OrdinalIgnoreCase) ||
-                                    label.Contains("TUN", StringComparison.OrdinalIgnoreCase) ||
-                                    label.Contains("Happ", StringComparison.OrdinalIgnoreCase) ||
-                                    label.Contains("xray", StringComparison.OrdinalIgnoreCase) ||
-                                    label.Contains("sing", StringComparison.OrdinalIgnoreCase) ||
-                                    label.Contains("nekobox", StringComparison.OrdinalIgnoreCase) ||
-                                    label.Contains("clash", StringComparison.OrdinalIgnoreCase);
-
-                if (!looksLikeVpn)
-                {
-                    continue;
-                }
-
+                bool isVpn = IsVpnInterface(ni, label);
                 IPInterfaceProperties props = ni.GetIPProperties();
+                List<IPAddress> target = isVpn ? vpnAddresses : nonVpnAddresses;
                 foreach (UnicastIPAddressInformation uni in props.UnicastAddresses)
                 {
-                    results.Add(uni.Address);
+                    target.Add(uni.Address);
                 }
 
-                foreach (IPAddress dns in props.DnsAddresses)
+                if (isVpn)
                 {
-                    results.Add(dns);
+                    foreach (IPAddress dns in props.DnsAddresses)
+                    {
+                        vpnAddresses.Add(dns);
+                    }
                 }
             }
         }
         catch
         {
-            // Fall back safely to empty VPN address list.
+            // Fall back safely to empty address lists.
         }
 
-        return results;
+        return (vpnAddresses, nonVpnAddresses, HasNonVpnRoutableIpv6(nonVpnAddresses));
     }
+
+    private static (IReadOnlyCollection<IPAddress> VpnAddresses, bool HasNonVpnRoutableIpv6) InspectNetworkInterfaces()
+    {
+        var details = InspectNetworkInterfacesWithDetails();
+        return (details.VpnAddresses, details.HasNonVpnRoutableIpv6);
+    }
+
+    private static bool IsVpnInterface(NetworkInterface ni, string label) =>
+        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
+        ni.NetworkInterfaceType == NetworkInterfaceType.Ppp ||
+        label.Contains("VPN", StringComparison.OrdinalIgnoreCase) ||
+        label.Contains("Amnezia", StringComparison.OrdinalIgnoreCase) ||
+        label.Contains("WireGuard", StringComparison.OrdinalIgnoreCase) ||
+        label.Contains("Wintun", StringComparison.OrdinalIgnoreCase) ||
+        label.Contains("TAP", StringComparison.OrdinalIgnoreCase) ||
+        label.Contains("TUN", StringComparison.OrdinalIgnoreCase) ||
+        label.Contains("Happ", StringComparison.OrdinalIgnoreCase) ||
+        label.Contains("xray", StringComparison.OrdinalIgnoreCase) ||
+        label.Contains("sing", StringComparison.OrdinalIgnoreCase) ||
+        label.Contains("nekobox", StringComparison.OrdinalIgnoreCase) ||
+        label.Contains("clash", StringComparison.OrdinalIgnoreCase);
 
     private void UpsertBlockRule(
         dynamic policy,

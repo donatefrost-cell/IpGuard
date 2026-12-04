@@ -1448,6 +1448,249 @@ public sealed class GuardDaemonTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task SmartLinkRouting_SendsRegularLinksToYandexAndProtectedSitesToCleanIsolatedBrowser()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string yandexExe = Path.Combine(_tempDir, "browser.exe");
+        string chromeExe = Path.Combine(_tempDir, "chrome.exe");
+        await File.WriteAllBytesAsync(yandexExe, []);
+        await File.WriteAllBytesAsync(chromeExe, []);
+
+        ConfigStore store = new(_tempDir);
+        store.Save(new GuardConfig
+        {
+            AllowedIps = ["203.0.113.10"],
+            ProtectionEnabled = true,
+            SiteGuardEnabled = true,
+            GuardedDomains = ["claude.ai", "anthropic.com"],
+            PreferredLinkBrowserPath = yandexExe,
+            ProtectedSitesBrowserPath = chromeExe,
+            UseIsolatedProfileForProtectedSites = true,
+            RouteOnlyGuardedLinks = true,
+            BlockProtectedSitesInYandexBrowser = true,
+            LastVpnIanaTimezone = "Europe/Amsterdam"
+        });
+
+        FakeIpChecker ip = new() { NextResult = IpCheckResult.Ok("198.51.100.42", "mock", 5) };
+        using GuardDaemon daemon = new(
+            store, ip, new IfeoManager(new FakeIfeoRegistry()), new FakeProcessInspector(),
+            @"C:\IpGuard\IpGuard.exe", () => DateTime.UtcNow, TimeSpan.FromSeconds(3), new FakeFirewallManager(), new FakeWindowInspector());
+
+        Assert.True(GuardDaemon.IsGuardedUrl("https://claude.ai/chat/123", ["claude.ai"]));
+        Assert.False(GuardDaemon.IsGuardedUrl("https://youtube.com/watch?v=1", ["claude.ai"]));
+
+        // Regular link opens immediately in Yandex Browser even when IP mismatches
+        IpcResponse regularResp = await daemon.HandleOpenUrlRequestAsync("https://youtube.com/watch?v=1", null, false);
+        Assert.True(regularResp.Allowed);
+        Assert.False(regularResp.IsGuardedUrl);
+        Assert.False(regularResp.UseIsolatedBrowserProfile);
+        Assert.Equal(yandexExe, regularResp.TargetBrowserPath);
+
+        // Protected link is blocked on mismatch IP
+        IpcResponse blockedClaude = await daemon.HandleOpenUrlRequestAsync("https://claude.ai/new", null, false);
+        Assert.False(blockedClaude.Allowed);
+        Assert.True(blockedClaude.IsGuardedUrl);
+
+        // With valid VPN IP, protected link routes to isolated Chrome; Yandex browser.exe is still blocked on site proxy
+        ip.NextResult = IpCheckResult.Ok("203.0.113.10", "mock", 5);
+        IpcResponse allowedClaude = await daemon.HandleOpenUrlRequestAsync("https://claude.ai/new", null, false);
+        Assert.True(allowedClaude.Allowed);
+        Assert.True(allowedClaude.IsGuardedUrl);
+        Assert.True(allowedClaude.UseIsolatedBrowserProfile);
+        Assert.True(allowedClaude.ForceEnglishBrowserUi);
+        Assert.Equal(chromeExe, allowedClaude.TargetBrowserPath);
+
+        SiteAccessDecision yandexDecision = await daemon.VerifySiteAccessAsync("claude.ai", forceFresh: false, clientProcessName: "browser.exe");
+        Assert.False(yandexDecision.Allowed);
+
+        SiteAccessDecision chromeDecision = await daemon.VerifySiteAccessAsync("claude.ai", forceFresh: false, clientProcessName: "chrome.exe");
+        Assert.True(chromeDecision.Allowed);
+    }
+
+    [Fact]
+    public async Task HandleOpenUrlRequestAsync_ForceCleanBrowserUsesLiveGeoTimezoneAndCreatesIcuBundle()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string chromeExe = Path.Combine(_tempDir, "chrome.exe");
+        await File.WriteAllBytesAsync(chromeExe, []);
+
+        ConfigStore store = new(_tempDir);
+        store.Save(new GuardConfig
+        {
+            AllowedIps = ["203.0.113.10"],
+            ProtectionEnabled = true,
+            SiteGuardEnabled = true,
+            MaskAppGeoAndWebRtc = true,
+            GuardedDomains = ["claude.ai"],
+            ProtectedSitesBrowserPath = chromeExe,
+            UseIsolatedProfileForProtectedSites = true,
+            LastVpnIanaTimezone = null
+        });
+
+        FakeIpChecker ip = new() { NextResult = IpCheckResult.Ok("203.0.113.10", "mock", 5) };
+        using GuardDaemon daemon = new(
+            store,
+            ip,
+            new IfeoManager(new FakeIfeoRegistry()),
+            new FakeProcessInspector(),
+            @"C:\IpGuard\IpGuard.exe",
+            () => DateTime.UtcNow,
+            TimeSpan.FromSeconds(3),
+            new FakeFirewallManager(),
+            new FakeWindowInspector(),
+            geoLookup: (_, _) => Task.FromResult<VpnGeoProfile?>(new VpnGeoProfile(
+                "203.0.113.10", "NL", "Netherlands", "Europe/Amsterdam", "W. Europe Standard Time", "176")),
+            hasActiveVpnTunnel: () => true);
+
+        IpcResponse resp = await daemon.HandleOpenUrlRequestAsync(
+            "https://claude.ai/new",
+            pinCode: null,
+            bypassOnce: false,
+            forceCleanAiBrowser: true);
+
+        Assert.True(resp.Allowed);
+        Assert.Equal("Europe/Amsterdam", resp.VpnTimezone);
+        Assert.True(resp.MaskAppGeoAndWebRtc);
+        Assert.True(resp.UseIsolatedBrowserProfile);
+        Assert.False(string.IsNullOrWhiteSpace(resp.IcuTimezoneDir));
+        Assert.True(File.Exists(Path.Combine(resp.IcuTimezoneDir!, IcuTimezoneOverride.WindowsZonesFileName)));
+    }
+
+    [Fact]
+    public async Task SmartLinkRouting_RoutesNonGuardedLinksFromChosenSourceAppsToCleanBrowser_AndBlocksOnlyMarkedYandexFolders()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string yandexExe = Path.Combine(_tempDir, "browser.exe");
+        string chromeExe = Path.Combine(_tempDir, "chrome.exe");
+        await File.WriteAllBytesAsync(yandexExe, []);
+        await File.WriteAllBytesAsync(chromeExe, []);
+
+        ConfigStore store = new(_tempDir);
+        store.Save(new GuardConfig
+        {
+            AllowedIps = ["203.0.113.10"],
+            ProtectionEnabled = true,
+            SiteGuardEnabled = true,
+            PreferredLinkBrowserPath = yandexExe,
+            ProtectedSitesBrowserPath = chromeExe,
+            UseIsolatedProfileForProtectedSites = true,
+            RouteOnlyGuardedLinks = true,
+            BlockProtectedSitesInYandexBrowser = true,
+            CleanBrowserSourceApps = ["Claude.exe", "ChatGPT.exe"],
+            SiteFolders =
+            [
+                new SiteFolder
+                {
+                    Name = "Claude",
+                    BuiltInPackId = "claude",
+                    Enabled = true,
+                    BlockInYandexBrowser = true,
+                    Domains = ["claude.ai", "anthropic.com"]
+                },
+                new SiteFolder
+                {
+                    Name = "Google Gemini",
+                    BuiltInPackId = "gemini",
+                    Enabled = true,
+                    BlockInYandexBrowser = false,
+                    Domains = ["gemini.google.com", "aistudio.google.com"]
+                }
+            ]
+        });
+
+        FakeIpChecker ip = new() { NextResult = IpCheckResult.Ok("203.0.113.10", "mock", 5) };
+        using GuardDaemon daemon = new(
+            store, ip, new IfeoManager(new FakeIfeoRegistry()), new FakeProcessInspector(),
+            @"C:\IpGuard\IpGuard.exe", () => DateTime.UtcNow, TimeSpan.FromSeconds(3), new FakeFirewallManager(), new FakeWindowInspector());
+
+        // Non-guarded link clicked from Claude or ChatGPT must go to isolated Clean Chrome!
+        IpcResponse fromClaude = await daemon.HandleOpenUrlRequestAsync("https://youtu.be/abc", null, false, false, "Claude.exe");
+        Assert.True(fromClaude.Allowed);
+        Assert.Equal(chromeExe, fromClaude.TargetBrowserPath);
+        Assert.True(fromClaude.UseIsolatedBrowserProfile);
+
+        IpcResponse fromChatGptAlias = await daemon.HandleOpenUrlRequestAsync("https://example.org", null, false, false, "chatgpt-desktop.exe");
+        Assert.True(fromChatGptAlias.Allowed);
+        Assert.Equal(chromeExe, fromChatGptAlias.TargetBrowserPath);
+        Assert.True(fromChatGptAlias.UseIsolatedBrowserProfile);
+
+        // Same non-guarded link clicked from another app (e.g. Telegram/Discord) still goes to Yandex!
+        IpcResponse fromOtherApp = await daemon.HandleOpenUrlRequestAsync("https://youtu.be/abc", null, false, false, "Telegram.exe");
+        Assert.True(fromOtherApp.Allowed);
+        Assert.Equal(yandexExe, fromOtherApp.TargetBrowserPath);
+        Assert.False(fromOtherApp.UseIsolatedBrowserProfile);
+
+        // Per-folder Yandex blocking: Claude is blocked in Yandex (with policy block flag), AI Studio is allowed in Yandex!
+        SiteAccessDecision claudeYandex = await daemon.VerifySiteAccessAsync("claude.ai", forceFresh: false, clientProcessName: "browser.exe");
+        Assert.False(claudeYandex.Allowed);
+        Assert.True(claudeYandex.IsBrowserPolicyBlock);
+
+        SiteAccessDecision aiStudioYandex = await daemon.VerifySiteAccessAsync("aistudio.google.com", forceFresh: false, clientProcessName: "browser.exe");
+        Assert.True(aiStudioYandex.Allowed);
+        Assert.False(aiStudioYandex.IsBrowserPolicyBlock);
+    }
+
+    [Fact]
+    public void WindowsProcessInspector_GetRunningProcessNamesFast_IncludesCurrentProcess()
+    {
+        HashSet<string> names = WindowsProcessInspector.GetRunningProcessNamesFast();
+        Assert.NotEmpty(names);
+
+        string? currentPath = Environment.ProcessPath;
+        if (!string.IsNullOrWhiteSpace(currentPath))
+        {
+            string exeName = Path.GetFileName(currentPath);
+            Assert.Contains(exeName, names);
+        }
+    }
+
+    [Fact]
+    public async Task RunFullSecurityAuditAsync_FlagsUnguardedRunningAiApp_AndPreservesQuietNotifications()
+    {
+        Directory.CreateDirectory(_tempDir);
+        ConfigStore store = new(_tempDir);
+        store.Save(new GuardConfig
+        {
+            AllowedIps = ["203.0.113.10"],
+            ProtectionEnabled = true,
+            SiteGuardEnabled = true,
+            MaskAppGeoAndWebRtc = true,
+            QuietNotifications = true,
+            GuardedApps =
+            [
+                new GuardedApp { Id = "c1", DisplayName = "Claude", ExeName = "Claude.exe", Enabled = true }
+            ]
+        });
+
+        ConfigStore reloadedStore = new(_tempDir);
+        Assert.True(reloadedStore.LoadOrCreateDefault().QuietNotifications);
+
+        FakeProcessInspector procs = new();
+        procs.Running.Add("ChatGPT.exe");
+        FakeIpChecker ip = new() { NextResult = IpCheckResult.Ok("203.0.113.10", "mock", 5) };
+
+        using GuardDaemon daemon = new(
+            store, ip, new IfeoManager(new FakeIfeoRegistry()), procs,
+            @"C:\IpGuard\IpGuard.exe", () => DateTime.UtcNow, TimeSpan.FromSeconds(3),
+            new FakeFirewallManager(), new FakeWindowInspector(),
+            geoLookup: (_, _) => Task.FromResult<VpnGeoProfile?>(new VpnGeoProfile(
+                "203.0.113.10", "NL", "Netherlands", "Europe/Amsterdam", "W. Europe Standard Time", "176")),
+            hasActiveVpnTunnel: () => true);
+
+        Assert.True(daemon.ConfigSnapshot.QuietNotifications);
+
+        var auditWithUnguarded = await daemon.RunFullSecurityAuditAsync();
+        Assert.Equal(8, auditWithUnguarded.TotalCount);
+        Assert.Contains("ChatGPT.exe", auditWithUnguarded.Summary);
+        Assert.Contains("добавьте в список и перезапустите", auditWithUnguarded.Summary);
+
+        procs.Running.Remove("ChatGPT.exe");
+        var auditClean = await daemon.RunFullSecurityAuditAsync();
+        Assert.Contains("не обнаружены", auditClean.Summary);
+        Assert.True(auditClean.PassedCount >= auditWithUnguarded.PassedCount);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempDir))

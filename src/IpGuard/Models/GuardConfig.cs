@@ -18,6 +18,7 @@ public sealed class GuardConfig
     public bool MaskAppGeoAndWebRtc { get; set; } = true;
     public bool ForceEnglishBrowserUi { get; set; }
     public bool SyncWindowsTimezoneToVpn { get; set; }
+    public bool QuietNotifications { get; set; }
     public bool SiteGuardEnabled { get; set; } = true;
     public List<string> GuardedDomains { get; set; } = ["claude.ai", "anthropic.com"];
     public List<SiteFolder> SiteFolders { get; set; } = [];
@@ -27,6 +28,11 @@ public sealed class GuardConfig
     public bool OwnedAutoConfigUrl { get; set; }
     public string? PreviousAutoConfigUrl { get; set; }
     public string? PreferredLinkBrowserPath { get; set; }
+    public string? ProtectedSitesBrowserPath { get; set; }
+    public bool UseIsolatedProfileForProtectedSites { get; set; } = true;
+    public bool RouteOnlyGuardedLinks { get; set; } = true;
+    public bool BlockProtectedSitesInYandexBrowser { get; set; } = true;
+    public List<string> CleanBrowserSourceApps { get; set; } = [];
     public string? LastVpnCountryCode { get; set; }
     public string? LastVpnCountryName { get; set; }
     public string? LastVpnIanaTimezone { get; set; }
