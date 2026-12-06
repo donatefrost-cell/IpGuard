@@ -968,6 +968,108 @@ public sealed class SiteGuardProxyTests
         }
     }
 
+    [Fact]
+    public async Task SiteGuardProxy_CloseTunnelsExceptProcesses_PreservesBridgeBrowserAndClosesOthers()
+    {
+        TcpListener echoListener = new(IPAddress.Loopback, 0);
+        echoListener.Start();
+        int echoPort = ((IPEndPoint)echoListener.LocalEndpoint).Port;
+        using CancellationTokenSource echoCts = new();
+        Task echoTask = Task.Run(async () =>
+        {
+            while (!echoCts.IsCancellationRequested)
+            {
+                try
+                {
+                    TcpClient serverClient = await echoListener.AcceptTcpClientAsync(echoCts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        using (serverClient)
+                        using (NetworkStream ns = serverClient.GetStream())
+                        {
+                            byte[] buf = new byte[1024];
+                            int n;
+                            while ((n = await ns.ReadAsync(buf, echoCts.Token)) > 0)
+                            {
+                                await ns.WriteAsync(buf.AsMemory(0, n), echoCts.Token);
+                            }
+                        }
+                    });
+                }
+                catch
+                {
+                    break;
+                }
+            }
+        });
+
+        List<TcpClient> outboundClients = [];
+        try
+        {
+            Dictionary<int, (int Pid, string? ProcessName)> procByPort = [];
+            FakeSystemProxyBackend backend = new();
+            using SiteGuardProxy proxy = new(
+                (host, proc, _) => Task.FromResult(new SiteAccessDecision(true, "claude.ai", "203.0.113.10", ["203.0.113.10"], null)),
+                backend,
+                preferredPort: 0,
+                outboundStreamFactory: async (_, _, ct) =>
+                {
+                    TcpClient c = new();
+                    outboundClients.Add(c);
+                    await c.ConnectAsync(IPAddress.Loopback, echoPort, ct);
+                    return c.GetStream();
+                },
+                clientProcessResolver: port => procByPort.TryGetValue(port, out var info) ? info : (0, null));
+
+            bool owned = false;
+            string? previous = null;
+            proxy.ApplyConfiguration(true, ["claude.ai"], ref owned, ref previous);
+
+            using TcpClient chromeClient = new();
+            chromeClient.Client.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            int chromePort = ((IPEndPoint)chromeClient.Client.LocalEndPoint!).Port;
+            procByPort[chromePort] = (101, "chrome.exe");
+            await chromeClient.ConnectAsync(IPAddress.Loopback, proxy.ListenPort);
+
+            using TcpClient yandexClient = new();
+            yandexClient.Client.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            int yandexPort = ((IPEndPoint)yandexClient.Client.LocalEndPoint!).Port;
+            procByPort[yandexPort] = (202, "browser.exe");
+            await yandexClient.ConnectAsync(IPAddress.Loopback, proxy.ListenPort);
+
+            using NetworkStream chromeStream = chromeClient.GetStream();
+            using NetworkStream yandexStream = yandexClient.GetStream();
+
+            await chromeStream.WriteAsync(Encoding.ASCII.GetBytes("CONNECT claude.ai:443 HTTP/1.1\r\nHost: claude.ai:443\r\n\r\n"));
+            await yandexStream.WriteAsync(Encoding.ASCII.GetBytes("CONNECT claude.ai:443 HTTP/1.1\r\nHost: claude.ai:443\r\n\r\n"));
+
+            byte[] buf = new byte[256];
+            Assert.StartsWith("HTTP/1.1 200", Encoding.ASCII.GetString(buf, 0, await chromeStream.ReadAsync(buf)));
+            Assert.StartsWith("HTTP/1.1 200", Encoding.ASCII.GetString(buf, 0, await yandexStream.ReadAsync(buf)));
+            Assert.Equal(2, proxy.ActiveTunnelCount);
+
+            proxy.CloseTunnelsExceptProcesses(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "chrome.exe" });
+            await Task.Delay(150);
+            Assert.Equal(1, proxy.ActiveTunnelCount);
+
+            // Chrome tunnel still relays data cleanly.
+            await chromeStream.WriteAsync("still-alive"u8.ToArray());
+            int n = await chromeStream.ReadAsync(buf);
+            Assert.Equal("still-alive", Encoding.UTF8.GetString(buf, 0, n));
+        }
+        finally
+        {
+            foreach (TcpClient c in outboundClients)
+            {
+                c.Dispose();
+            }
+
+            echoCts.Cancel();
+            echoListener.Stop();
+            await echoTask;
+        }
+    }
+
     private static async Task<string> SendConnectAsync(int proxyPort, string host, int targetPort)
     {
         using TcpClient client = new();

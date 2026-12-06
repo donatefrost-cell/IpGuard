@@ -789,4 +789,51 @@ public sealed class VpsBridgeTests
             try { Directory.Delete(tempDir, true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task GuardDaemon_VerifySiteAccessAsync_BlocksGuardedDomainsFromTunBypassedProcess()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "IpGuardBypassTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using TcpListener mockUpstream = new(IPAddress.Loopback, 0);
+            mockUpstream.Start();
+            int upstreamPort = ((IPEndPoint)mockUpstream.LocalEndpoint).Port;
+
+            using LocalVpsBridgeManager bridge = new();
+            await bridge.StartLoopbackForwarderForTestAsync(new Uri($"http://127.0.0.1:{upstreamPort}"));
+
+            ConfigStore store = new(Path.Combine(tempDir, "config.json"));
+            store.Save(new GuardConfig
+            {
+                ProtectionEnabled = true,
+                SiteGuardEnabled = true,
+                VpsBridgeEnabled = true,
+                BridgeWholeDeviceMode = true,
+                BridgeTunBypassExes = ["game.exe"],
+                GuardedDomains = ["claude.ai"],
+                AllowedIps = ["203.0.113.1"]
+            });
+
+            using GuardDaemon daemon = new(
+                store,
+                new StaticIpChecker(),
+                new IfeoManager(new NullIfeoRegistry()),
+                new MockProcessInspector(),
+                ipGuardExePath: @"C:\IpGuard\IpGuard.exe",
+                firewallManager: new MockFirewallManager(),
+                windowInspector: new MockWindowInspector(),
+                bridgeManager: bridge);
+
+            SiteAccessDecision bypassedDecision = await daemon.VerifySiteAccessAsync("claude.ai", clientProcessName: "game.exe");
+            Assert.False(bypassedDecision.Allowed);
+            Assert.True(bypassedDecision.IsBrowserPolicyBlock);
+            Assert.Contains("Без VPN", bypassedDecision.Reason, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
 }

@@ -260,7 +260,8 @@ public static class DeviceResetService
             {
                 File.Copy(claudeJsonPath, Path.Combine(backupDir, ".claude.json"), overwrite: true);
                 string raw = File.ReadAllText(claudeJsonPath, Encoding.UTF8);
-                if (JsonNode.Parse(raw) is JsonObject root)
+                if (!string.IsNullOrWhiteSpace(raw) &&
+                    JsonNode.Parse(raw, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) is JsonObject root)
                 {
                     foreach (string key in ClaudeCodeFingerprintKeys)
                     {

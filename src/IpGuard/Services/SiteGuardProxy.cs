@@ -1014,6 +1014,28 @@ public sealed partial class SiteGuardProxy : IDisposable
         }
     }
 
+    public void CloseTunnelsExceptProcesses(IReadOnlySet<string> keepProcessNames)
+    {
+        ArgumentNullException.ThrowIfNull(keepProcessNames);
+        foreach (KeyValuePair<long, ActiveTunnelState> entry in _activeTunnels)
+        {
+            string? procName = entry.Value.ClientProcessName;
+            if (!string.IsNullOrWhiteSpace(procName) && keepProcessNames.Contains(procName))
+            {
+                continue;
+            }
+
+            try
+            {
+                entry.Value.Cts.Cancel();
+            }
+            catch
+            {
+                // Ignore cancellation race during tunnel teardown.
+            }
+        }
+    }
+
     private void ReapIdleTunnels()
     {
         if (_disposed || _activeTunnels.IsEmpty)
@@ -1234,10 +1256,6 @@ public sealed partial class SiteGuardProxy : IDisposable
             return;
         }
 
-        byte[] established = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\nProxy-Agent: IpGuard\r\n\r\n");
-        await clientStream.WriteAsync(established, ct).ConfigureAwait(false);
-        await clientStream.FlushAsync(ct).ConfigureAwait(false);
-
         bool isBrowserClient = IsBrowserProcessName(clientProcessName);
         long tunnelId = Interlocked.Increment(ref _nextTunnelId);
         using CancellationTokenSource tunnelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -1259,6 +1277,10 @@ public sealed partial class SiteGuardProxy : IDisposable
 
         try
         {
+            byte[] established = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\nProxy-Agent: IpGuard\r\n\r\n");
+            await clientStream.WriteAsync(established, tunnelCts.Token).ConfigureAwait(false);
+            await clientStream.FlushAsync(tunnelCts.Token).ConfigureAwait(false);
+
             Task up = RelayAsync(clientStream, remoteStream, tunnelCts, cancelPeerOnEof: true, tunnelState, isClientToServer: true, allowReverify: isBrowserClient);
             Task down = RelayAsync(remoteStream, clientStream, tunnelCts, cancelPeerOnEof: true, tunnelState, isClientToServer: false, allowReverify: false);
             await Task.WhenAll(up, down).ConfigureAwait(false);

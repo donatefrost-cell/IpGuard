@@ -405,6 +405,72 @@ public sealed class ExtrasToolsTests : IDisposable
         Assert.False(env.ContainsKey("HTTPS_PROXY"));
     }
 
+    [Fact]
+    public void ClaudeCodeStealthService_ToleratesEmptyCommentedAndNonStringEnvJson()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string fakeProfile = Path.Combine(_tempDir, "UserProfileLenient");
+        string claudeDir = Path.Combine(fakeProfile, ".claude");
+        string backupRoot = Path.Combine(_tempDir, "LenientBackups");
+        Directory.CreateDirectory(claudeDir);
+
+        string settingsPath = Path.Combine(claudeDir, "settings.json");
+        File.WriteAllText(settingsPath, "   \r\n");
+        ClaudeCodeStealthStatus emptyStatus = ClaudeCodeStealthService.InspectStatus(fakeProfile);
+        Assert.False(emptyStatus.IsApplied);
+
+        File.WriteAllText(settingsPath, """
+            {
+              // user comment
+              "env": {
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                "DISABLE_TELEMETRY": true,
+                "https_proxy": "http://stale-lower:8888",
+              },
+            }
+            """);
+
+        ClaudeCodeStealthStatus nonStringInspect = ClaudeCodeStealthService.InspectStatus(fakeProfile);
+        Assert.True(nonStringInspect.IsApplied);
+        Assert.True(nonStringInspect.HasProxyConfigured);
+
+        ClaudeCodeStealthResult applied = ClaudeCodeStealthService.ApplyStealthProfile(
+            "Europe/Berlin",
+            bridgeProxyUrl: null,
+            userProfileOverride: fakeProfile,
+            customBackupRoot: backupRoot);
+        Assert.True(applied.Ok, applied.Message);
+
+        string after = File.ReadAllText(settingsPath);
+        Assert.DoesNotContain("stale-lower", after, StringComparison.Ordinal);
+        Assert.DoesNotContain("https_proxy", after, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DeviceResetService_ResetClaudeCode_ToleratesCommentsAndTrailingCommas()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string fakeProfile = Path.Combine(_tempDir, "UserProfileResetLenient");
+        string backupRoot = Path.Combine(_tempDir, "LenientCodeResetBackups");
+        Directory.CreateDirectory(fakeProfile);
+
+        string claudeJson = Path.Combine(fakeProfile, ".claude.json");
+        File.WriteAllText(claudeJson, """
+            {
+              // telemetry id
+              "userID": "id-commented",
+              "mcpServers": { "a": {}, },
+            }
+            """);
+
+        DeviceResetResult res = DeviceResetService.ResetClaudeCode(fakeProfile, backupRoot);
+        Assert.True(res.Ok, res.Message);
+        Assert.Equal(1, res.RemovedEntriesCount);
+        string after = File.ReadAllText(claudeJson);
+        Assert.DoesNotContain("id-commented", after, StringComparison.Ordinal);
+        Assert.Contains("mcpServers", after, StringComparison.Ordinal);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempDir))

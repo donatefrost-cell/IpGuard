@@ -3351,13 +3351,6 @@ public partial class MainWindow : Window
         try
         {
             (bool ok, _, _, string msg) = await _daemon.StartBridgeWithModeAsync(active);
-            if (ok && !cfg.VpsBridgeEnabled)
-            {
-                GuardConfig latest = _daemon.ConfigSnapshot;
-                latest.VpsBridgeEnabled = true;
-                await _daemon.ApplyConfigAsync(latest);
-            }
-
             ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok);
         }
         finally
@@ -3445,12 +3438,18 @@ public partial class MainWindow : Window
     {
         bool desired = BridgeStealthTunCheck.IsChecked == true;
         GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Выключение стелс-режима TUN-адаптера"))
+        {
+            BridgeStealthTunCheck.IsChecked = cfg.BridgeStealthTunMode;
+            return;
+        }
+
         cfg.BridgeStealthTunMode = desired;
         await _daemon.ApplyConfigAsync(cfg);
 
         if (_daemon.BridgeManager.IsTunActive)
         {
-            ShowVpsBridgeBanner("Применяю режим стелс-адаптера к TUN...");
+            ShowVpsBridgeBanner("Применяю режим стелс-адаптера к TUN (без утечек)...");
             (bool ok, string msg) = await _daemon.ReloadWholeDeviceTunIfActiveAsync();
             ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok);
         }
@@ -3468,6 +3467,11 @@ public partial class MainWindow : Window
     private async void ConfigureTunBypass_Click(object sender, RoutedEventArgs e)
     {
         GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Настройка исключений «Без VPN» в режиме всего ПК"))
+        {
+            return;
+        }
+
         TunBypassAppsDialog dlg = new(cfg.BridgeTunBypassExes, cfg.GuardedApps) { Owner = this };
         if (dlg.ShowDialog() != true)
         {
@@ -3479,7 +3483,7 @@ public partial class MainWindow : Window
 
         if (_daemon.BridgeManager.IsTunActive)
         {
-            ShowVpsBridgeBanner("Обновляю исключения TUN...");
+            ShowVpsBridgeBanner("Обновляю исключения TUN (без утечек)...");
             (bool ok, string msg) = await _daemon.ReloadWholeDeviceTunIfActiveAsync();
             ShowVpsBridgeBanner(
                 ok ? $"Исключения прямого выхода обновлены ({cfg.BridgeTunBypassExes.Count})." : msg,
@@ -3512,16 +3516,24 @@ public partial class MainWindow : Window
                 VpsBridgeProfile? active = cfg.VpsBridgeProfiles.FirstOrDefault(p => string.Equals(p.Id, cfg.ActiveVpsBridgeProfileId, StringComparison.Ordinal))
                     ?? cfg.VpsBridgeProfiles.FirstOrDefault();
 
+                if (!_daemon.BridgeManager.IsRunning && active is null)
+                {
+                    BridgeWholeDeviceCheck.IsChecked = false;
+                    ShowVpsBridgeBanner("Сначала добавьте конфиг ниже, затем включите режим «Весь трафик устройства».", isError: true);
+                    return;
+                }
+
+                string targetTunName = cfg.BridgeStealthTunMode ? "LocalNet" : "IpGuardTun";
                 if (!_daemon.BridgeManager.IsRunning && active is not null)
                 {
                     await _daemon.SetBridgeWholeDeviceModeAsync(true);
-                    ShowVpsBridgeBanner($"Запускаю мост «{active.Name}» и TUN-интерфейс для всего устройства...");
+                    ShowVpsBridgeBanner($"Запускаю мост «{active.Name}» и TUN {targetTunName} для всего устройства...");
                     (bool ok, _, bool tunOk, string msg) = await _daemon.StartBridgeWithModeAsync(active);
                     ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok && tunOk);
                 }
                 else
                 {
-                    ShowVpsBridgeBanner("Переключаю весь трафик устройства на TUN IpGuardTun (без утечек)...");
+                    ShowVpsBridgeBanner($"Переключаю весь трафик устройства на TUN {targetTunName} (без утечек)...");
                     (bool ok, bool tunOk, string msg) = await _daemon.SetBridgeWholeDeviceModeAsync(true);
                     ShowVpsBridgeBanner(msg, isError: !ok && !_daemon.BridgeManager.IsRunning, isSuccess: tunOk);
                 }

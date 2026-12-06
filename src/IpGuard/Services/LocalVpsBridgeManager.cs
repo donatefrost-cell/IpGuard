@@ -22,7 +22,11 @@ public sealed class LocalVpsBridgeManager : IDisposable
     public const int PreferredHttpPort = 10808;
     public const int PreferredSocksPort = 10809;
 
+    private const int MaxConcurrentProxyClients = 512;
+
     private readonly object _sync = new();
+    private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
+    private readonly SemaphoreSlim _proxySlots = new(MaxConcurrentProxyClients, MaxConcurrentProxyClients);
     private bool _isRunning;
     private bool _isTunActive;
     private CancellationTokenSource? _runCts;
@@ -83,163 +87,173 @@ public sealed class LocalVpsBridgeManager : IDisposable
             return (false, null, parseErr ?? "Не удалось расшифровать или разобрать профиль моста.");
         }
 
-        Stop();
-        CleanupStaleRunDirectories();
-
-        string runDir = Path.Combine(GetBridgeRunRoot(), Guid.NewGuid().ToString("N"));
-        EnsureRestrictedBridgeRunDirectory(runDir);
-
-        int httpPort = AllocateFreeLoopbackPort(PreferredHttpPort);
-        int socksPort = AllocateFreeLoopbackPort(PreferredSocksPort, exclude: httpPort);
-
-        CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await _lifecycleLock.WaitAsync(ct).ConfigureAwait(false);
+        string runDir;
+        CancellationTokenSource cts;
         bool started = false;
         string? startErr = null;
-
         try
         {
-            switch (parsed.Kind)
+            StopCore();
+            CleanupStaleRunDirectories();
+
+            runDir = Path.Combine(GetBridgeRunRoot(), Guid.NewGuid().ToString("N"));
+            EnsureRestrictedBridgeRunDirectory(runDir);
+
+            int httpPort = AllocateFreeLoopbackPort(PreferredHttpPort);
+            int socksPort = AllocateFreeLoopbackPort(PreferredSocksPort, exclude: httpPort);
+
+            cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+            try
             {
-                case VpsBridgeKind.AmneziaWg:
-                case VpsBridgeKind.WireGuard:
+                switch (parsed.Kind)
                 {
-                    (bool dlOk, string? awgExe, string dlMsg) = await BridgeEngineDownloader.EnsureAwgWireproxyAsync(ct).ConfigureAwait(false);
-                    if (!dlOk || string.IsNullOrWhiteSpace(awgExe))
+                    case VpsBridgeKind.AmneziaWg:
+                    case VpsBridgeKind.WireGuard:
                     {
-                        startErr = dlMsg;
+                        (bool dlOk, string? awgExe, string dlMsg) = await BridgeEngineDownloader.EnsureAwgWireproxyAsync(ct).ConfigureAwait(false);
+                        if (!dlOk || string.IsNullOrWhiteSpace(awgExe))
+                        {
+                            startErr = dlMsg;
+                            break;
+                        }
+
+                        string wgConfPath = Path.Combine(runDir, "wg.conf");
+                        string proxyConfPath = Path.Combine(runDir, "wireproxy.conf");
+                        await File.WriteAllTextAsync(wgConfPath, parsed.ExtractedWgConf!, new UTF8Encoding(false), ct).ConfigureAwait(false);
+                        // Run awg-wireproxy as pure SOCKS5 (httpPort: 0); C# loopback adapter handles HTTP CONNECT/GET/POST reliably.
+                        await File.WriteAllTextAsync(proxyConfPath, VpsConfigParser.BuildAwgWireproxyConfig(wgConfPath, 0, socksPort), new UTF8Encoding(false), ct).ConfigureAwait(false);
+
+                        Process proc = SpawnEngineProcess(awgExe, ["-c", proxyConfPath], runDir, out List<string> engineErrors);
+                        bool listening = await WaitForPortAsync(socksPort, proc, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
+                        if (!listening)
+                        {
+                            SafeKillProcess(proc);
+                            startErr = FormatStartFailure(
+                                "awg-wireproxy не открыл локальный порт (проверьте Endpoint, ключи и параметры [Interface]/[Peer]).",
+                                engineErrors);
+                            break;
+                        }
+
+                        Uri localSocks = new($"socks5://127.0.0.1:{socksPort}");
+                        StartLoopbackAdapterLocked(localSocks, httpPort, runDir, profile.Id, profile.Name, proc, cts, socksPort);
+                        AttachExitWatcher(proc);
+                        started = true;
                         break;
                     }
 
-                    string wgConfPath = Path.Combine(runDir, "wg.conf");
-                    string proxyConfPath = Path.Combine(runDir, "wireproxy.conf");
-                    await File.WriteAllTextAsync(wgConfPath, parsed.ExtractedWgConf!, new UTF8Encoding(false), ct).ConfigureAwait(false);
-                    // Run awg-wireproxy as pure SOCKS5 (httpPort: 0); C# loopback adapter handles HTTP CONNECT/GET/POST reliably.
-                    await File.WriteAllTextAsync(proxyConfPath, VpsConfigParser.BuildAwgWireproxyConfig(wgConfPath, 0, socksPort), new UTF8Encoding(false), ct).ConfigureAwait(false);
-
-                    Process proc = SpawnEngineProcess(awgExe, ["-c", proxyConfPath], runDir, out List<string> engineErrors);
-                    bool listening = await WaitForPortAsync(socksPort, proc, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
-                    if (!listening)
+                    case VpsBridgeKind.SingBoxUri:
                     {
-                        SafeKillProcess(proc);
-                        startErr = FormatStartFailure(
-                            "awg-wireproxy не открыл локальный порт (проверьте Endpoint, ключи и параметры [Interface]/[Peer]).",
-                            engineErrors);
+                        (bool dlOk, string? sbExe, string dlMsg) = await BridgeEngineDownloader.EnsureSingBoxAsync(ct).ConfigureAwait(false);
+                        if (!dlOk || string.IsNullOrWhiteSpace(sbExe))
+                        {
+                            startErr = dlMsg;
+                            break;
+                        }
+
+                        string sbConfPath = Path.Combine(runDir, "sing-box.json");
+                        string sbJson = VpsConfigParser.BuildSingBoxRuntimeConfigJson(parsed.SingBoxOutboundJson!, httpPort);
+                        await File.WriteAllTextAsync(sbConfPath, sbJson, new UTF8Encoding(false), ct).ConfigureAwait(false);
+
+                        Process proc = SpawnEngineProcess(sbExe, ["run", "-c", sbConfPath], runDir, out List<string> engineErrors);
+                        bool listening = await WaitForPortAsync(httpPort, proc, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
+                        if (!listening)
+                        {
+                            SafeKillProcess(proc);
+                            startErr = FormatStartFailure(
+                                "sing-box не смог запустить туннель (проверьте ключ/ссылку).",
+                                engineErrors);
+                            break;
+                        }
+
+                        lock (_sync)
+                        {
+                            _engineProcess = proc;
+                            _runCts = cts;
+                            _tempRunDir = runDir;
+                            ListenPort = httpPort;
+                            SocksListenPort = httpPort;
+                            ActiveProfileId = profile.Id;
+                            ActiveProfileName = profile.Name;
+                            _isRunning = true;
+                        }
+                        AttachExitWatcher(proc);
+                        started = true;
                         break;
                     }
 
-                    Uri localSocks = new($"socks5://127.0.0.1:{socksPort}");
-                    StartLoopbackAdapterLocked(localSocks, httpPort, runDir, profile.Id, profile.Name, proc, cts, socksPort);
-                    AttachExitWatcher(proc);
-                    started = true;
-                    break;
-                }
-
-                case VpsBridgeKind.SingBoxUri:
-                {
-                    (bool dlOk, string? sbExe, string dlMsg) = await BridgeEngineDownloader.EnsureSingBoxAsync(ct).ConfigureAwait(false);
-                    if (!dlOk || string.IsNullOrWhiteSpace(sbExe))
+                    case VpsBridgeKind.HttpProxy:
+                    case VpsBridgeKind.Socks5Proxy:
                     {
-                        startErr = dlMsg;
+                        StartLoopbackAdapterLocked(parsed.ProxyUri!, httpPort, runDir, profile.Id, profile.Name, proc: null, cts);
+                        started = true;
                         break;
                     }
 
-                    string sbConfPath = Path.Combine(runDir, "sing-box.json");
-                    string sbJson = VpsConfigParser.BuildSingBoxRuntimeConfigJson(parsed.SingBoxOutboundJson!, httpPort);
-                    await File.WriteAllTextAsync(sbConfPath, sbJson, new UTF8Encoding(false), ct).ConfigureAwait(false);
-
-                    Process proc = SpawnEngineProcess(sbExe, ["run", "-c", sbConfPath], runDir, out List<string> engineErrors);
-                    bool listening = await WaitForPortAsync(httpPort, proc, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
-                    if (!listening)
+                    case VpsBridgeKind.SshTunnel:
                     {
-                        SafeKillProcess(proc);
-                        startErr = FormatStartFailure(
-                            "sing-box не смог запустить туннель (проверьте ключ/ссылку).",
-                            engineErrors);
+                        SshBridgeSpec spec = parsed.SshSpec!;
+                        string sshExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "OpenSSH", "ssh.exe");
+                        if (!File.Exists(sshExe))
+                        {
+                            startErr = "Встроенный клиент OpenSSH (ssh.exe) не найден в Windows.";
+                            break;
+                        }
+
+                        IReadOnlyList<string> sshArgs;
+                        try
+                        {
+                            sshArgs = BuildSshArgumentList(spec, socksPort);
+                        }
+                        catch (Exception ex)
+                        {
+                            startErr = ex.Message;
+                            break;
+                        }
+
+                        Process proc = SpawnEngineProcess(sshExe, sshArgs, runDir, out List<string> engineErrors);
+                        bool listening = await WaitForPortAsync(socksPort, proc, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
+                        if (!listening)
+                        {
+                            SafeKillProcess(proc);
+                            startErr = FormatStartFailure(
+                                "SSH-туннель не подключился (проверьте IP, логин и SSH-ключ).",
+                                engineErrors);
+                            break;
+                        }
+
+                        Uri localSocks = new($"socks5://127.0.0.1:{socksPort}");
+                        StartLoopbackAdapterLocked(localSocks, httpPort, runDir, profile.Id, profile.Name, proc, cts, socksPort);
+                        AttachExitWatcher(proc);
+                        started = true;
                         break;
                     }
-
-                    lock (_sync)
-                    {
-                        _engineProcess = proc;
-                        _runCts = cts;
-                        _tempRunDir = runDir;
-                        ListenPort = httpPort;
-                        SocksListenPort = httpPort;
-                        ActiveProfileId = profile.Id;
-                        ActiveProfileName = profile.Name;
-                        _isRunning = true;
-                    }
-                    AttachExitWatcher(proc);
-                    started = true;
-                    break;
-                }
-
-                case VpsBridgeKind.HttpProxy:
-                case VpsBridgeKind.Socks5Proxy:
-                {
-                    StartLoopbackAdapterLocked(parsed.ProxyUri!, httpPort, runDir, profile.Id, profile.Name, proc: null, cts);
-                    started = true;
-                    break;
-                }
-
-                case VpsBridgeKind.SshTunnel:
-                {
-                    SshBridgeSpec spec = parsed.SshSpec!;
-                    string sshExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "OpenSSH", "ssh.exe");
-                    if (!File.Exists(sshExe))
-                    {
-                        startErr = "Встроенный клиент OpenSSH (ssh.exe) не найден в Windows.";
-                        break;
-                    }
-
-                    IReadOnlyList<string> sshArgs;
-                    try
-                    {
-                        sshArgs = BuildSshArgumentList(spec, socksPort);
-                    }
-                    catch (Exception ex)
-                    {
-                        startErr = ex.Message;
-                        break;
-                    }
-
-                    Process proc = SpawnEngineProcess(sshExe, sshArgs, runDir, out List<string> engineErrors);
-                    bool listening = await WaitForPortAsync(socksPort, proc, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
-                    if (!listening)
-                    {
-                        SafeKillProcess(proc);
-                        startErr = FormatStartFailure(
-                            "SSH-туннель не подключился (проверьте IP, логин и SSH-ключ).",
-                            engineErrors);
-                        break;
-                    }
-
-                    Uri localSocks = new($"socks5://127.0.0.1:{socksPort}");
-                    StartLoopbackAdapterLocked(localSocks, httpPort, runDir, profile.Id, profile.Name, proc, cts, socksPort);
-                    AttachExitWatcher(proc);
-                    started = true;
-                    break;
                 }
             }
-        }
-        catch (Exception ex)
-        {
-            startErr = $"Ошибка запуска моста: {ex.Message}";
-        }
+            catch (Exception ex)
+            {
+                startErr = $"Ошибка запуска моста: {ex.Message}";
+            }
 
-        if (!started)
-        {
-            cts.Dispose();
-            TryDeleteDirectory(runDir);
-            StateChanged?.Invoke();
-            return (false, null, startErr ?? "Не удалось запустить мост VPS.");
-        }
+            if (!started)
+            {
+                cts.Dispose();
+                TryDeleteDirectory(runDir);
+                StateChanged?.Invoke();
+                return (false, null, startErr ?? "Не удалось запустить мост VPS.");
+            }
 
-        lock (_sync)
+            lock (_sync)
+            {
+                ActiveKind = parsed.Kind;
+                ActiveEndpointHost = ExtractHostOnly(parsed);
+                LastTunError = null;
+            }
+        }
+        finally
         {
-            ActiveKind = parsed.Kind;
-            ActiveEndpointHost = ExtractHostOnly(parsed);
-            LastTunError = null;
+            _lifecycleLock.Release();
         }
 
         IpCheckResult check = await CheckBridgeExternalIpAsync(ct).ConfigureAwait(false);
@@ -264,6 +278,11 @@ public sealed class LocalVpsBridgeManager : IDisposable
     public async Task<IpCheckResult> CheckBridgeExternalIpAsync(CancellationToken ct = default)
     {
         string? proxyUrl = LocalHttpProxyUrl;
+        string? profileIdAtCheck;
+        lock (_sync)
+        {
+            profileIdAtCheck = ActiveProfileId;
+        }
         if (!IsRunning || string.IsNullOrWhiteSpace(proxyUrl))
         {
             return IpCheckResult.Fail("Мост VPS сейчас не запущен.", endpoint: null, latencyMs: 0);
@@ -291,7 +310,16 @@ public sealed class LocalVpsBridgeManager : IDisposable
                     parsed.AddressFamily == AddressFamily.InterNetwork)
                 {
                     string ip = parsed.ToString();
-                    LastBridgeExitIp = ip;
+                    lock (_sync)
+                    {
+                        if (!_isRunning || !string.Equals(ActiveProfileId, profileIdAtCheck, StringComparison.Ordinal))
+                        {
+                            return IpCheckResult.Fail("Профиль моста изменился во время проверки IP.", endpoint: ep, latencyMs: sw.ElapsedMilliseconds);
+                        }
+
+                        LastBridgeExitIp = ip;
+                    }
+
                     _ = Task.Run(async () =>
                     {
                         try
@@ -299,8 +327,20 @@ public sealed class LocalVpsBridgeManager : IDisposable
                             VpnGeoProfile? geo = await GeoIpLookup.LookupAsync(ip, CancellationToken.None, proxyUrl).ConfigureAwait(false);
                             if (geo is not null)
                             {
-                                LastBridgeGeo = geo;
-                                StateChanged?.Invoke();
+                                bool updated = false;
+                                lock (_sync)
+                                {
+                                    if (_isRunning && string.Equals(ActiveProfileId, profileIdAtCheck, StringComparison.Ordinal))
+                                    {
+                                        LastBridgeGeo = geo;
+                                        updated = true;
+                                    }
+                                }
+
+                                if (updated)
+                                {
+                                    StateChanged?.Invoke();
+                                }
                             }
                         }
                         catch
@@ -329,151 +369,168 @@ public sealed class LocalVpsBridgeManager : IDisposable
         bool restartIfActive = false,
         CancellationToken ct = default)
     {
-        if (!enable)
+        await _lifecycleLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            bool wasActive = StopTunProcessInternal();
-            StateChanged?.Invoke();
-            return (true, wasActive ? $"TUN-адаптер {ActiveTunInterfaceName} остановлен." : "TUN-адаптер уже выключен.");
-        }
+            if (!enable)
+            {
+                bool wasActive = StopTunProcessInternal();
+                StateChanged?.Invoke();
+                return (true, wasActive ? $"TUN-адаптер {ActiveTunInterfaceName} остановлен." : "TUN-адаптер уже выключен.");
+            }
 
-        string ifaceName = stealthAdapter ? "LocalNet" : "IpGuardTun";
-        if (IsTunActive)
-        {
-            if (!restartIfActive)
+            string ifaceName = stealthAdapter ? "LocalNet" : "IpGuardTun";
+            if (IsTunActive && !restartIfActive)
             {
                 return (true, $"TUN-режим {ActiveTunInterfaceName} уже активен.");
             }
 
-            StopTunProcessInternal();
-        }
-
-        int httpPort;
-        int socksPort;
-        VpsBridgeKind? kind;
-        string? endpointHost;
-        lock (_sync)
-        {
-            if (!_isRunning || (_engineProcess is not null && SafeHasExited(_engineProcess)))
-            {
-                LastTunError = "Сначала запустите локальный мост VPS.";
-                return (false, LastTunError);
-            }
-
-            httpPort = ListenPort;
-            socksPort = SocksListenPort;
-            kind = ActiveKind;
-            endpointHost = ActiveEndpointHost;
-        }
-
-        if (!ElevationHelper.IsAdministrator())
-        {
-            LastTunError = "Для режима TUN (все приложения) запустите IpGuard от имени администратора.";
-            return (false, LastTunError);
-        }
-
-        (bool sbOk, string? sbExe, string sbMsg) = await BridgeEngineDownloader.EnsureSingBoxAsync(ct).ConfigureAwait(false);
-        if (!sbOk || string.IsNullOrWhiteSpace(sbExe))
-        {
-            LastTunError = sbMsg;
-            return (false, sbMsg);
-        }
-
-        (bool wtOk, string? wtDll, string wtMsg) = await BridgeEngineDownloader.EnsureWintunAsync(ct).ConfigureAwait(false);
-        if (!wtOk || string.IsNullOrWhiteSpace(wtDll))
-        {
-            LastTunError = wtMsg;
-            return (false, wtMsg);
-        }
-
-        string enginesDir = BridgeEngineDownloader.GetEnginesDirectory();
-        string? bypassIp = await ResolveBypassIpv4Async(endpointHost, ct).ConfigureAwait(false);
-
-        bool upstreamTcpOnly = kind != VpsBridgeKind.SingBoxUri;
-        JsonObject upstreamOutbound;
-        if (socksPort > 0)
-        {
-            upstreamOutbound = new JsonObject
-            {
-                ["type"] = "socks",
-                ["server"] = "127.0.0.1",
-                ["server_port"] = socksPort,
-                ["version"] = "5"
-            };
-        }
-        else if (httpPort > 0)
-        {
-            upstreamOutbound = new JsonObject
-            {
-                ["type"] = "http",
-                ["server"] = "127.0.0.1",
-                ["server_port"] = httpPort
-            };
-        }
-        else
-        {
-            LastTunError = "Локальный порт моста не инициализирован.";
-            return (false, LastTunError);
-        }
-
-        string tunConfigJson = VpsConfigParser.BuildSingBoxWholeDeviceTunConfigJson(
-            upstreamOutbound.ToJsonString(),
-            mixedListenPort: null,
-            bypassEndpointHost: bypassIp,
-            upstreamTcpOnly: upstreamTcpOnly,
-            bypassProcessNames: bypassProcessNames,
-            stealthAdapter: stealthAdapter);
-
-        StopTunProcessInternal();
-        string tunDir = Path.Combine(GetBridgeRunRoot(), "tun-" + Guid.NewGuid().ToString("N"));
-        EnsureRestrictedBridgeRunDirectory(tunDir);
-        string tunConfPath = Path.Combine(tunDir, "tun-sing-box.json");
-        await File.WriteAllTextAsync(tunConfPath, tunConfigJson, new UTF8Encoding(false), ct).ConfigureAwait(false);
-
-        Process? proc = null;
-        try
-        {
-            proc = SpawnEngineProcess(sbExe, ["run", "-c", tunConfPath], enginesDir, out List<string> errors);
-            bool alive = await WaitForTunInterfaceAsync(proc, ifaceName, TimeSpan.FromSeconds(4), ct).ConfigureAwait(false);
-            if (!alive || SafeHasExited(proc))
-            {
-                SafeKillProcess(proc);
-                TryDeleteDirectory(tunDir);
-                string err = FormatStartFailure($"Не удалось поднять TUN-интерфейс {ifaceName}.", errors);
-                LastTunError = err;
-                return (false, err);
-            }
-
+            int httpPort;
+            int socksPort;
+            VpsBridgeKind? kind;
+            string? endpointHost;
             lock (_sync)
             {
-                if (!_isRunning)
+                if (!_isRunning || (_engineProcess is not null && SafeHasExited(_engineProcess)))
                 {
-                    SafeKillProcess(proc);
-                    TryDeleteDirectory(tunDir);
-                    LastTunError = "Мост был остановлен во время запуска TUN.";
+                    LastTunError = "Сначала запустите локальный мост VPS.";
                     return (false, LastTunError);
                 }
 
-                _tunProcess = proc;
-                _tunRunDir = tunDir;
-                _isTunActive = true;
-                ActiveTunInterfaceName = ifaceName;
-                LastTunError = null;
+                httpPort = ListenPort;
+                socksPort = SocksListenPort;
+                kind = ActiveKind;
+                endpointHost = ActiveEndpointHost;
             }
 
-            AttachTunExitWatcher(proc);
-            StateChanged?.Invoke();
-            return (true, $"Весь трафик устройства направлен через TUN {ifaceName} (без утечек).");
+            if (!ElevationHelper.IsAdministrator())
+            {
+                LastTunError = "Для режима TUN (все приложения) запустите IpGuard от имени администратора.";
+                return (false, LastTunError);
+            }
+
+            (bool sbOk, string? sbExe, string sbMsg) = await BridgeEngineDownloader.EnsureSingBoxAsync(ct).ConfigureAwait(false);
+            if (!sbOk || string.IsNullOrWhiteSpace(sbExe))
+            {
+                LastTunError = sbMsg;
+                return (false, sbMsg);
+            }
+
+            (bool wtOk, string? wtDll, string wtMsg) = await BridgeEngineDownloader.EnsureWintunAsync(ct).ConfigureAwait(false);
+            if (!wtOk || string.IsNullOrWhiteSpace(wtDll))
+            {
+                LastTunError = wtMsg;
+                return (false, wtMsg);
+            }
+
+            string enginesDir = BridgeEngineDownloader.GetEnginesDirectory();
+            string? bypassIp = await ResolveBypassIpv4Async(endpointHost, ct).ConfigureAwait(false);
+
+            bool upstreamTcpOnly = kind != VpsBridgeKind.SingBoxUri;
+            JsonObject upstreamOutbound;
+            if (socksPort > 0)
+            {
+                upstreamOutbound = new JsonObject
+                {
+                    ["type"] = "socks",
+                    ["server"] = "127.0.0.1",
+                    ["server_port"] = socksPort,
+                    ["version"] = "5"
+                };
+            }
+            else if (httpPort > 0)
+            {
+                upstreamOutbound = new JsonObject
+                {
+                    ["type"] = "http",
+                    ["server"] = "127.0.0.1",
+                    ["server_port"] = httpPort
+                };
+            }
+            else
+            {
+                LastTunError = "Локальный порт моста не инициализирован.";
+                return (false, LastTunError);
+            }
+
+            string tunConfigJson = VpsConfigParser.BuildSingBoxWholeDeviceTunConfigJson(
+                upstreamOutbound.ToJsonString(),
+                mixedListenPort: null,
+                bypassEndpointHost: bypassIp,
+                upstreamTcpOnly: upstreamTcpOnly,
+                bypassProcessNames: bypassProcessNames,
+                stealthAdapter: stealthAdapter);
+
+            // Stop previous TUN only right before spawning the replacement process.
+            StopTunProcessInternal();
+            string tunDir = Path.Combine(GetBridgeRunRoot(), "tun-" + Guid.NewGuid().ToString("N"));
+            EnsureRestrictedBridgeRunDirectory(tunDir);
+            string tunConfPath = Path.Combine(tunDir, "tun-sing-box.json");
+            await File.WriteAllTextAsync(tunConfPath, tunConfigJson, new UTF8Encoding(false), ct).ConfigureAwait(false);
+
+            Process? proc = null;
+            try
+            {
+                proc = SpawnEngineProcess(sbExe, ["run", "-c", tunConfPath], enginesDir, out List<string> errors);
+                bool alive = await WaitForTunInterfaceAsync(proc, ifaceName, TimeSpan.FromSeconds(4), ct).ConfigureAwait(false);
+                if (!alive || SafeHasExited(proc))
+                {
+                    SafeKillProcess(proc);
+                    TryDeleteDirectory(tunDir);
+                    string err = FormatStartFailure($"Не удалось поднять TUN-интерфейс {ifaceName}.", errors);
+                    LastTunError = err;
+                    return (false, err);
+                }
+
+                lock (_sync)
+                {
+                    if (!_isRunning)
+                    {
+                        SafeKillProcess(proc);
+                        TryDeleteDirectory(tunDir);
+                        LastTunError = "Мост был остановлен во время запуска TUN.";
+                        return (false, LastTunError);
+                    }
+
+                    _tunProcess = proc;
+                    _tunRunDir = tunDir;
+                    _isTunActive = true;
+                    ActiveTunInterfaceName = ifaceName;
+                    LastTunError = null;
+                }
+
+                AttachTunExitWatcher(proc);
+                StateChanged?.Invoke();
+                return (true, $"Весь трафик устройства направлен через TUN {ifaceName} (без утечек).");
+            }
+            catch (Exception ex)
+            {
+                SafeKillProcess(proc);
+                TryDeleteDirectory(tunDir);
+                LastTunError = $"Ошибка запуска TUN: {ex.Message}";
+                return (false, LastTunError);
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            SafeKillProcess(proc);
-            TryDeleteDirectory(tunDir);
-            LastTunError = $"Ошибка запуска TUN: {ex.Message}";
-            return (false, LastTunError);
+            _lifecycleLock.Release();
         }
     }
 
     public void Stop()
+    {
+        _lifecycleLock.Wait();
+        try
+        {
+            StopCore();
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+        }
+    }
+
+    private void StopCore()
     {
         Process? proc;
         Process? tunProc;
@@ -545,11 +602,11 @@ public sealed class LocalVpsBridgeManager : IDisposable
             ActiveProfileId = profileId;
             ActiveProfileName = profileName;
             _isRunning = true;
-            _acceptLoopTask = Task.Run(() => AcceptLoopAsync(listener, upstreamProxyUri, cts.Token), cts.Token);
+            _acceptLoopTask = Task.Run(() => AcceptLoopAsync(listener, upstreamProxyUri, _proxySlots, cts.Token), cts.Token);
         }
     }
 
-    private static async Task AcceptLoopAsync(TcpListener listener, Uri upstreamProxyUri, CancellationToken ct)
+    private static async Task AcceptLoopAsync(TcpListener listener, Uri upstreamProxyUri, SemaphoreSlim proxySlots, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
@@ -572,7 +629,23 @@ public sealed class LocalVpsBridgeManager : IDisposable
                 continue;
             }
 
-            _ = Task.Run(() => HandleProxyClientAsync(client, upstreamProxyUri, ct), ct);
+            if (!proxySlots.Wait(0))
+            {
+                client.Dispose();
+                continue;
+            }
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await HandleProxyClientAsync(client, upstreamProxyUri, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    proxySlots.Release();
+                }
+            }, CancellationToken.None);
         }
     }
 
@@ -588,9 +661,13 @@ public sealed class LocalVpsBridgeManager : IDisposable
 
         try
         {
+            using CancellationTokenSource handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            handshakeCts.CancelAfter(TimeSpan.FromSeconds(15));
+            CancellationToken hsCt = handshakeCts.Token;
+
             while (filled < headerBuf.Length)
             {
-                int read = await clientStream.ReadAsync(headerBuf.AsMemory(filled), ct).ConfigureAwait(false);
+                int read = await clientStream.ReadAsync(headerBuf.AsMemory(filled), hsCt).ConfigureAwait(false);
                 if (read <= 0)
                 {
                     return;
@@ -646,7 +723,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
             }
 
             using TcpClient upstream = new() { NoDelay = true };
-            await upstream.ConnectAsync(upstreamUri.Host, upstreamUri.Port, ct).ConfigureAwait(false);
+            await upstream.ConnectAsync(upstreamUri.Host, upstreamUri.Port, hsCt).ConfigureAwait(false);
             using NetworkStream upStream = upstream.GetStream();
 
             int bodyOffset = headerEnd + 4;
@@ -654,28 +731,28 @@ public sealed class LocalVpsBridgeManager : IDisposable
 
             if (upstreamUri.Scheme.StartsWith("socks", StringComparison.OrdinalIgnoreCase))
             {
-                await ConnectUpstreamSocks5Async(upStream, upstreamUri, targetHost, targetPort, ct).ConfigureAwait(false);
+                await ConnectUpstreamSocks5Async(upStream, upstreamUri, targetHost, targetPort, hsCt).ConfigureAwait(false);
 
                 if (isConnect)
                 {
-                    await clientStream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), ct).ConfigureAwait(false);
+                    await clientStream.WriteAsync("HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray(), hsCt).ConfigureAwait(false);
                 }
                 else
                 {
                     string originHeaders = RewriteHttpRequestForOriginServer(headerText);
-                    await upStream.WriteAsync(Encoding.ASCII.GetBytes(originHeaders + "\r\n\r\n"), ct).ConfigureAwait(false);
+                    await upStream.WriteAsync(Encoding.ASCII.GetBytes(originHeaders + "\r\n\r\n"), hsCt).ConfigureAwait(false);
                 }
             }
             else
             {
                 string rewritten = InjectUpstreamProxyAuthHeader(headerText, upstreamUri);
                 byte[] outBytes = Encoding.ASCII.GetBytes(rewritten + "\r\n\r\n");
-                await upStream.WriteAsync(outBytes, ct).ConfigureAwait(false);
+                await upStream.WriteAsync(outBytes, hsCt).ConfigureAwait(false);
             }
 
             if (trailingBodyLen > 0)
             {
-                await upStream.WriteAsync(headerBuf.AsMemory(bodyOffset, trailingBodyLen), ct).ConfigureAwait(false);
+                await upStream.WriteAsync(headerBuf.AsMemory(bodyOffset, trailingBodyLen), hsCt).ConfigureAwait(false);
             }
 
             await RelayBidirectionalAsync(ownedClient, upstream, clientStream, upStream, ct).ConfigureAwait(false);

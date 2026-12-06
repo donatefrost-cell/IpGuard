@@ -23,6 +23,12 @@ public sealed record ClaudeCodeStealthResult(
 /// </summary>
 public static class ClaudeCodeStealthService
 {
+    private static readonly JsonDocumentOptions LenientJsonOptions = new()
+    {
+        CommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true
+    };
+
     private static readonly string[] ManagedKeys =
     [
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
@@ -35,8 +41,36 @@ public static class ClaudeCodeStealthService
         "ICU_TIMEZONE_FILES_DIR",
         "HTTP_PROXY",
         "HTTPS_PROXY",
-        "NO_PROXY"
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy"
     ];
+
+    private static string? TryGetStringValue(JsonNode? node)
+    {
+        if (node is JsonValue val)
+        {
+            if (val.TryGetValue<string>(out string? s))
+            {
+                return s;
+            }
+
+            if (val.TryGetValue<bool>(out bool b))
+            {
+                return b ? "1" : "0";
+            }
+
+            if (val.TryGetValue<long>(out long l))
+            {
+                return l.ToString();
+            }
+        }
+
+        return null;
+    }
 
     public static string GetSettingsPath(string? userProfileOverride = null)
     {
@@ -60,7 +94,17 @@ public static class ClaudeCodeStealthService
         try
         {
             string json = File.ReadAllText(settingsPath, Encoding.UTF8);
-            JsonNode? rootNode = JsonNode.Parse(json);
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return new ClaudeCodeStealthStatus(
+                    IsApplied: false,
+                    ConfiguredTimezone: null,
+                    HasProxyConfigured: false,
+                    SettingsPath: settingsPath,
+                    Summary: "Claude Code: стелс-профиль не применён (settings.json пуст).");
+            }
+
+            JsonNode? rootNode = JsonNode.Parse(json, documentOptions: LenientJsonOptions);
             if (rootNode is not JsonObject root ||
                 root["env"] is not JsonObject envObj)
             {
@@ -72,11 +116,15 @@ public static class ClaudeCodeStealthService
                     Summary: "Claude Code: стелс-профиль не применён (блок env пуст).");
             }
 
-            bool telemetryOff = string.Equals(envObj["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]?.GetValue<string>(), "1", StringComparison.Ordinal) &&
-                                string.Equals(envObj["DISABLE_TELEMETRY"]?.GetValue<string>(), "1", StringComparison.Ordinal);
-            string? tz = envObj["TZ"]?.GetValue<string>();
-            bool hasProxy = !string.IsNullOrWhiteSpace(envObj["HTTPS_PROXY"]?.GetValue<string>()) ||
-                            !string.IsNullOrWhiteSpace(envObj["HTTP_PROXY"]?.GetValue<string>());
+            bool telemetryOff = string.Equals(TryGetStringValue(envObj["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]), "1", StringComparison.Ordinal) &&
+                                string.Equals(TryGetStringValue(envObj["DISABLE_TELEMETRY"]), "1", StringComparison.Ordinal);
+            string? tz = TryGetStringValue(envObj["TZ"]);
+            bool hasProxy = !string.IsNullOrWhiteSpace(TryGetStringValue(envObj["HTTPS_PROXY"])) ||
+                            !string.IsNullOrWhiteSpace(TryGetStringValue(envObj["HTTP_PROXY"])) ||
+                            !string.IsNullOrWhiteSpace(TryGetStringValue(envObj["ALL_PROXY"])) ||
+                            !string.IsNullOrWhiteSpace(TryGetStringValue(envObj["https_proxy"])) ||
+                            !string.IsNullOrWhiteSpace(TryGetStringValue(envObj["http_proxy"])) ||
+                            !string.IsNullOrWhiteSpace(TryGetStringValue(envObj["all_proxy"]));
 
             if (!telemetryOff)
             {
@@ -131,8 +179,15 @@ public static class ClaudeCodeStealthService
             {
                 backupPath = CreateBackupFile(settingsPath, "claude_code_settings", customBackupRoot);
                 string existingText = File.ReadAllText(settingsPath, Encoding.UTF8);
-                root = JsonNode.Parse(existingText) as JsonObject
-                    ?? throw new InvalidOperationException("Файл ~/.claude/settings.json не является JSON-объектом.");
+                if (string.IsNullOrWhiteSpace(existingText))
+                {
+                    root = new JsonObject();
+                }
+                else
+                {
+                    root = JsonNode.Parse(existingText, documentOptions: LenientJsonOptions) as JsonObject
+                        ?? throw new InvalidOperationException("Файл ~/.claude/settings.json не является JSON-объектом.");
+                }
             }
             else
             {
@@ -170,13 +225,23 @@ public static class ClaudeCodeStealthService
                 string cleanProxy = bridgeProxyUrl.Trim();
                 envObj["HTTP_PROXY"] = cleanProxy;
                 envObj["HTTPS_PROXY"] = cleanProxy;
+                envObj["ALL_PROXY"] = cleanProxy;
                 envObj["NO_PROXY"] = "localhost,127.0.0.1,::1";
+                envObj.Remove("http_proxy");
+                envObj.Remove("https_proxy");
+                envObj.Remove("all_proxy");
+                envObj.Remove("no_proxy");
             }
             else
             {
                 envObj.Remove("HTTP_PROXY");
                 envObj.Remove("HTTPS_PROXY");
+                envObj.Remove("ALL_PROXY");
                 envObj.Remove("NO_PROXY");
+                envObj.Remove("http_proxy");
+                envObj.Remove("https_proxy");
+                envObj.Remove("all_proxy");
+                envObj.Remove("no_proxy");
             }
 
             WriteJsonAtomically(settingsPath, root);
@@ -211,7 +276,8 @@ public static class ClaudeCodeStealthService
         {
             backupPath = CreateBackupFile(settingsPath, "claude_code_settings", customBackupRoot);
             string existingText = File.ReadAllText(settingsPath, Encoding.UTF8);
-            if (JsonNode.Parse(existingText) is not JsonObject root ||
+            if (string.IsNullOrWhiteSpace(existingText) ||
+                JsonNode.Parse(existingText, documentOptions: LenientJsonOptions) is not JsonObject root ||
                 root["env"] is not JsonObject envObj)
             {
                 return new ClaudeCodeStealthResult(true, "Стелс-переменные Claude Code уже отсутствуют.", backupPath);

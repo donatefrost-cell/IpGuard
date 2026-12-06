@@ -713,6 +713,23 @@ public sealed class GuardDaemon : IDisposable
                     IsBrowserPolicyBlock: true);
             }
 
+            if (!string.IsNullOrWhiteSpace(clientProcessName) &&
+                _config.VpsBridgeEnabled &&
+                _config.BridgeWholeDeviceMode)
+            {
+                string normClientExe = Path.GetFileName(clientProcessName.Trim());
+                if (GetEffectiveTunBypassExesLocked().Any(b => string.Equals(b, normClientExe, StringComparison.OrdinalIgnoreCase)))
+                {
+                    return new SiteAccessDecision(
+                        false,
+                        matchedDomain,
+                        LastIpCheck?.DetectedIp,
+                        expectedIps,
+                        $"Процесс {normClientExe} добавлен в исключения «Без VPN» — доступ к защищённым сайтам закрыт во избежание утечки РФ IP.",
+                        IsBrowserPolicyBlock: true);
+                }
+            }
+
             bridgeCoversRequest = _config.VpsBridgeEnabled &&
                 _bridgeManager.IsRunning &&
                 (_config.BridgeWholeDeviceMode ||
@@ -2564,10 +2581,25 @@ public sealed class GuardDaemon : IDisposable
             lock (_stateLock)
             {
                 bool allowedNow = check.Success && IsIpAllowedLocked(check.DetectedIp);
-                if (_config.ProtectionEnabled && !allowedNow)
+                bool wholeDeviceBridgeOk = _config.VpsBridgeEnabled &&
+                                           _config.BridgeWholeDeviceMode &&
+                                           _bridgeManager.IsRunning &&
+                                           !string.IsNullOrWhiteSpace(_bridgeManager.LastBridgeExitIp);
+                if (_config.ProtectionEnabled && !allowedNow && !wholeDeviceBridgeOk)
                 {
-                    _lastSiteIpVerifiedByDomainUtc.Clear();
-                    _siteGuardProxy?.CloseAllActiveTunnels();
+                    if (_config.VpsBridgeEnabled && _bridgeManager.IsRunning && !string.IsNullOrWhiteSpace(_bridgeManager.LastBridgeExitIp))
+                    {
+                        HashSet<string> bridgeAppExes = _config.GuardedApps
+                            .Where(a => a.Enabled && _config.IsAppRoutedThroughBridge(a) && !string.IsNullOrWhiteSpace(a.ExeName))
+                            .Select(a => Path.GetFileName(a.ExeName.Trim()))
+                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        _siteGuardProxy?.CloseTunnelsExceptProcesses(bridgeAppExes);
+                    }
+                    else
+                    {
+                        _lastSiteIpVerifiedByDomainUtc.Clear();
+                        _siteGuardProxy?.CloseAllActiveTunnels();
+                    }
                 }
 
                 if (_config.ProtectionEnabled)
@@ -3798,6 +3830,31 @@ public sealed class GuardDaemon : IDisposable
         _switchingWholeDeviceMode = true;
         try
         {
+            bool delayForReload = false;
+            lock (_stateLock)
+            {
+                if (_config.ProtectionEnabled)
+                {
+                    SyncHostsSiteBlockerLocked(forceFailClosed: true);
+                    _siteGuardProxy?.CloseAllActiveTunnels();
+                    foreach (GuardedApp app in _config.GuardedApps.Where(a => a.Enabled))
+                    {
+                        if (_config.BlockBackgroundTraffic)
+                        {
+                            TryBlockApp(app);
+                        }
+
+                        TryApplyBridgeOnlyFirewall(app);
+                        delayForReload = true;
+                    }
+                }
+            }
+
+            if (delayForReload)
+            {
+                await Task.Delay(100, ct).ConfigureAwait(false);
+            }
+
             (bool ok, string msg) = await _bridgeManager.SetWholeDeviceTunAsync(
                 true,
                 bypassExes,
@@ -3869,6 +3926,12 @@ public sealed class GuardDaemon : IDisposable
 
             lock (_stateLock)
             {
+                if (!_config.VpsBridgeEnabled)
+                {
+                    _config.VpsBridgeEnabled = true;
+                    _configStore.Save(_config);
+                }
+
                 _wasWholeDeviceTunActive = _bridgeManager.IsTunActive;
                 SyncRulesLocked(includeAutostartSweep: false);
             }
@@ -4051,6 +4114,8 @@ public sealed class GuardDaemon : IDisposable
 
                     if (!_bridgeManager.IsRunning)
                     {
+                        _lastSiteIpVerifiedByDomainUtc.Clear();
+                        _siteGuardProxy?.CloseAllActiveTunnels();
                         if (EnforceBridgeStopKillSwitchLocked())
                         {
                             changed = true;
@@ -4059,6 +4124,8 @@ public sealed class GuardDaemon : IDisposable
                     else if (tunDroppedUnexpectedly && _config.VpsBridgeEnabled && _config.BridgeWholeDeviceMode)
                     {
                         // TUN dropped unexpectedly while bridge engine stayed alive -> fail-closed guard before fallback.
+                        _lastSiteIpVerifiedByDomainUtc.Clear();
+                        _siteGuardProxy?.CloseAllActiveTunnels();
                         if (EnforceBridgeStopKillSwitchLocked())
                         {
                             changed = true;
