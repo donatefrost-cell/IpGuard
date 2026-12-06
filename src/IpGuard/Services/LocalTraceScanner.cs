@@ -33,6 +33,7 @@ public sealed record TraceScanReport(
 public static partial class LocalTraceScanner
 {
     private const int MaxFindings = 200;
+    private const int MaxZipEntriesScanned = 500;
     private const long MaxMarkdownFileBytes = 2 * 1024 * 1024;
     private const long MaxZipEntryBytes = 25 * 1024 * 1024;
 
@@ -180,9 +181,10 @@ public static partial class LocalTraceScanner
         try
         {
             using ZipArchive archive = ZipFile.OpenRead(zipFilePath);
+            int entriesVisited = 0;
             foreach (ZipArchiveEntry entry in archive.Entries)
             {
-                if (findings.Count >= MaxFindings)
+                if (findings.Count >= MaxFindings || entriesVisited >= MaxZipEntriesScanned)
                 {
                     break;
                 }
@@ -199,9 +201,11 @@ public static partial class LocalTraceScanner
                     continue;
                 }
 
+                entriesVisited++;
                 scanned++;
-                using Stream stream = entry.Open();
-                using StreamReader reader = new(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                using Stream rawStream = entry.Open();
+                using BoundedReadStream bounded = new(rawStream, MaxZipEntryBytes);
+                using StreamReader reader = new(bounded, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
                 List<string> lines = [];
                 while (reader.ReadLine() is { } line)
                 {
@@ -365,6 +369,34 @@ public static partial class LocalTraceScanner
         }
 
         return sb.ToString();
+    }
+
+    private sealed class BoundedReadStream(Stream inner, long maxBytes) : Stream
+    {
+        private long _totalRead;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => _totalRead; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            long remaining = maxBytes - _totalRead;
+            if (remaining <= 0)
+            {
+                return 0;
+            }
+
+            int capped = (int)Math.Min(count, remaining);
+            int read = inner.Read(buffer, offset, capped);
+            _totalRead += read;
+            return read;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     [GeneratedRegex(@"-----BEGIN [A-Z ]*PRIVATE KEY-----")]

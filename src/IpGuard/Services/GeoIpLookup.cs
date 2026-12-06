@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 
@@ -111,28 +112,56 @@ public static class GeoIpLookup
         return FallbackIanaToWinTz.TryGetValue(trimmed, out string? fallback) ? fallback : null;
     }
 
-    public static async Task<VpnGeoProfile?> LookupAsync(string ip, CancellationToken ct = default)
+    public static Task<VpnGeoProfile?> LookupAsync(string ip, CancellationToken ct = default) =>
+        LookupAsync(ip, ct, proxyUrl: null);
+
+    public static async Task<VpnGeoProfile?> LookupAsync(string ip, CancellationToken ct, string? proxyUrl)
     {
         if (string.IsNullOrWhiteSpace(ip))
         {
             return null;
         }
 
-        string cleanIp = Uri.EscapeDataString(ip.Trim());
-        VpnGeoProfile? primary = await TryQueryIpWhoIsAsync(ip.Trim(), cleanIp, ct).ConfigureAwait(false);
-        if (primary is not null)
+        HttpClient? proxyClient = null;
+        HttpClientHandler? proxyHandler = null;
+        try
         {
-            return primary;
-        }
+            HttpClient httpClient = Client;
+            if (!string.IsNullOrWhiteSpace(proxyUrl))
+            {
+                proxyHandler = new HttpClientHandler
+                {
+                    Proxy = new WebProxy(proxyUrl),
+                    UseProxy = true
+                };
+                proxyClient = new HttpClient(proxyHandler)
+                {
+                    Timeout = TimeSpan.FromSeconds(4)
+                };
+                httpClient = proxyClient;
+            }
 
-        return await TryQueryIpApiAsync(ip.Trim(), cleanIp, ct).ConfigureAwait(false);
+            string cleanIp = Uri.EscapeDataString(ip.Trim());
+            VpnGeoProfile? primary = await TryQueryIpWhoIsAsync(httpClient, ip.Trim(), cleanIp, ct).ConfigureAwait(false);
+            if (primary is not null)
+            {
+                return primary;
+            }
+
+            return await TryQueryIpApiAsync(httpClient, ip.Trim(), cleanIp, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            proxyClient?.Dispose();
+            proxyHandler?.Dispose();
+        }
     }
 
-    private static async Task<VpnGeoProfile?> TryQueryIpWhoIsAsync(string ip, string escapedIp, CancellationToken ct)
+    private static async Task<VpnGeoProfile?> TryQueryIpWhoIsAsync(HttpClient httpClient, string ip, string escapedIp, CancellationToken ct)
     {
         try
         {
-            using HttpResponseMessage resp = await Client.GetAsync($"https://ipwho.is/{escapedIp}", ct).ConfigureAwait(false);
+            using HttpResponseMessage resp = await httpClient.GetAsync($"https://ipwho.is/{escapedIp}", ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
                 return null;
@@ -169,11 +198,11 @@ public static class GeoIpLookup
         }
     }
 
-    private static async Task<VpnGeoProfile?> TryQueryIpApiAsync(string ip, string escapedIp, CancellationToken ct)
+    private static async Task<VpnGeoProfile?> TryQueryIpApiAsync(HttpClient httpClient, string ip, string escapedIp, CancellationToken ct)
     {
         try
         {
-            using HttpResponseMessage resp = await Client
+            using HttpResponseMessage resp = await httpClient
                 .GetAsync($"http://ip-api.com/json/{escapedIp}?fields=status,country,countryCode,timezone", ct)
                 .ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)

@@ -242,9 +242,78 @@ public sealed class VpsBridgeTests
         Assert.Equal("http://127.0.0.1:18444", startInfo.Environment["HTTPS_PROXY"]);
         Assert.Equal("http://127.0.0.1:18444", startInfo.Environment["ALL_PROXY"]);
         Assert.Contains("127.0.0.1", startInfo.Environment["NO_PROXY"], StringComparison.Ordinal);
+        Assert.Equal("http://127.0.0.1:18444", startInfo.Environment["http_proxy"]);
+        Assert.Equal("http://127.0.0.1:18444", startInfo.Environment["https_proxy"]);
+        Assert.Equal("http://127.0.0.1:18444", startInfo.Environment["all_proxy"]);
+        Assert.Contains("127.0.0.1", startInfo.Environment["no_proxy"], StringComparison.Ordinal);
         Assert.Equal("Europe/Amsterdam", startInfo.Environment["TZ"]);
 
         Assert.True(WindowsFirewallManager.IsOwnedRuleName("IpGuard_BridgeOnly_Claude.exe_0"));
         Assert.True(WindowsFirewallManager.IsOwnedRuleName("IpGuard_BridgeOnlyV6_Claude.exe"));
+    }
+
+    [Fact]
+    public void VpsConfigParser_SecurityHardening_RejectsSshInjections_ZlibBomb_InvalidPorts_AndStripsWgHooks()
+    {
+        // SSH option injection via username or key path
+        Assert.False(VpsConfigParser.TryParse("ssh://-oProxyCommand=calc@203.0.113.1:22", out _, out _));
+        Assert.False(VpsConfigParser.TryParse("ssh://root@203.0.113.1:22?key=C:/k\" -o ProxyCommand=calc", out _, out _));
+        Assert.False(VpsConfigParser.TryParse("ssh://root@-oProxyCommand=calc:22", out _, out _));
+
+        // Out-of-range ports rejected
+        Assert.False(VpsConfigParser.TryParse("vless://11111111-1111-1111-1111-111111111111@203.0.113.20:70000#bad", out _, out _));
+
+        // WireGuard PostUp/PreUp hooks stripped
+        string dirtyConf = SampleAwgConf + "\nPostUp = calc.exe\nPreUp = cmd /c whoami\nPostDown = notepad.exe\n";
+        Assert.True(VpsConfigParser.TryParse(dirtyConf, out ParsedVpsConfig? cleaned, out _));
+        Assert.NotNull(cleaned?.ExtractedWgConf);
+        Assert.DoesNotContain("PostUp", cleaned!.ExtractedWgConf!, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("PreUp", cleaned.ExtractedWgConf!, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("PostDown", cleaned.ExtractedWgConf!, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("calc.exe", cleaned.ExtractedWgConf!, StringComparison.OrdinalIgnoreCase);
+
+        // ZLib bomb declared length rejected cleanly
+        byte[] bombBytes = new byte[16];
+        BinaryPrimitives.WriteInt32BigEndian(bombBytes, 50_000_000);
+        string bombUri = "vpn://" + Convert.ToBase64String(bombBytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        Assert.False(VpsConfigParser.TryParse(bombUri, out _, out string? bombErr));
+        Assert.Contains("512 КБ", bombErr);
+    }
+
+    [Fact]
+    public void LocalVpsBridgeManager_BuildSshArgumentList_EnforcesEndOfOptionsSeparator()
+    {
+        IReadOnlyList<string> args = LocalVpsBridgeManager.BuildSshArgumentList(
+            new SshBridgeSpec("203.0.113.26", 2222, "ubuntu", @"C:\keys\my id_ed25519"),
+            18111);
+
+        int separatorIdx = args.ToList().IndexOf("--");
+        Assert.True(separatorIdx > 0);
+        Assert.Equal("ubuntu@203.0.113.26", args[separatorIdx + 1]);
+        Assert.Contains("-i", args);
+        Assert.Contains(@"C:\keys\my id_ed25519", args);
+
+        Assert.Throws<InvalidOperationException>(() =>
+            LocalVpsBridgeManager.BuildSshArgumentList(new SshBridgeSpec("203.0.113.26", 22, "-oProxyCommand=calc", null), 18111));
+    }
+
+    [Fact]
+    public void LocalVpsBridgeManager_RewritesPlainHttpRequestOverSocks5_And_PinsEngineDigests()
+    {
+        string rawProxyReq =
+            "GET http://example.com:8080/v1/test?a=1 HTTP/1.1\r\n" +
+            "Host: example.com:8080\r\n" +
+            "Proxy-Connection: keep-alive\r\n" +
+            "Proxy-Authorization: Basic abc==\r\n" +
+            "Accept: application/json";
+
+        string rewritten = LocalVpsBridgeManager.RewriteHttpRequestForOriginServer(rawProxyReq);
+        Assert.StartsWith("GET /v1/test?a=1 HTTP/1.1\r\n", rewritten, StringComparison.Ordinal);
+        Assert.Contains("Host: example.com:8080", rewritten, StringComparison.Ordinal);
+        Assert.DoesNotContain("Proxy-Connection", rewritten, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Proxy-Authorization", rewritten, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Equal(64, BridgeEngineDownloader.AwgWireproxyExpectedSha256.Length);
+        Assert.Equal(64, BridgeEngineDownloader.SingBoxExpectedSha256.Length);
     }
 }

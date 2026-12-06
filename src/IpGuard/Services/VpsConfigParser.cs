@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Specialized;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
@@ -27,6 +28,8 @@ public sealed record ParsedVpsConfig(
 /// </summary>
 public static class VpsConfigParser
 {
+    private const int MaxAmneziaVpnUncompressedBytes = 512 * 1024;
+
     private static readonly string[] AmneziaWgObfuscationKeys =
     [
         "Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5"
@@ -244,23 +247,37 @@ public static class VpsConfigParser
         bool hasPublicKey = false;
         string? endpoint = null;
         bool isAwg = false;
+        List<string> sanitizedLines = [];
 
         foreach (string rawLine in confText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
         {
             string line = rawLine.Trim();
             if (line.StartsWith('#') || line.StartsWith(';') || line.StartsWith('['))
             {
+                sanitizedLines.Add(line);
                 continue;
             }
 
             int eq = line.IndexOf('=');
             if (eq <= 0)
             {
+                sanitizedLines.Add(line);
                 continue;
             }
 
             string key = line[..eq].Trim();
             string val = line[(eq + 1)..].Trim();
+
+            if (string.Equals(key, "PreUp", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(key, "PostUp", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(key, "PreDown", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(key, "PostDown", StringComparison.OrdinalIgnoreCase))
+            {
+                // Strip shell hook commands from imported configs for defense-in-depth.
+                continue;
+            }
+
+            sanitizedLines.Add(line);
 
             if (string.Equals(key, "PrivateKey", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(val))
             {
@@ -295,7 +312,7 @@ public static class VpsConfigParser
             string.IsNullOrWhiteSpace(suggestedNameOverride) ? defaultName : suggestedNameOverride.Trim(),
             endpoint,
             normalizedRaw,
-            ExtractedWgConf: NormalizeLineEndings(confText),
+            ExtractedWgConf: string.Join("\r\n", sanitizedLines) + "\r\n",
             SingBoxOutboundJson: null,
             ProxyUri: null,
             SshSpec: null);
@@ -318,10 +335,37 @@ public static class VpsConfigParser
             }
 
             // Qt qCompress puts a 4-byte big-endian uncompressed length header before zlib data.
+            int declaredLength = BinaryPrimitives.ReadInt32BigEndian(compressedWithHeader.AsSpan(0, 4));
+            if (declaredLength < 2 || declaredLength > MaxAmneziaVpnUncompressedBytes)
+            {
+                errorMessage = "Слишком большой или некорректный размер конфига vpn:// (лимит 512 КБ).";
+                return false;
+            }
+
             using MemoryStream ms = new(compressedWithHeader, 4, compressedWithHeader.Length - 4);
             using ZLibStream zlib = new(ms, CompressionMode.Decompress);
-            using StreamReader reader = new(zlib, Encoding.UTF8);
-            string jsonText = reader.ReadToEnd();
+            using MemoryStream outMs = new();
+            byte[] chunk = new byte[8192];
+            int totalBytes = 0;
+            while (true)
+            {
+                int read = zlib.Read(chunk, 0, chunk.Length);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                totalBytes += read;
+                if (totalBytes > MaxAmneziaVpnUncompressedBytes)
+                {
+                    errorMessage = "Слишком большой размер распакованного конфига vpn:// (лимит 512 КБ).";
+                    return false;
+                }
+
+                outMs.Write(chunk, 0, read);
+            }
+
+            string jsonText = Encoding.UTF8.GetString(outMs.ToArray());
 
             using JsonDocument doc = JsonDocument.Parse(jsonText);
             JsonElement root = doc.RootElement;
@@ -523,7 +567,7 @@ public static class VpsConfigParser
             ? "socks5://" + uriText["socks://".Length..]
             : uriText;
 
-        if (!Uri.TryCreate(normalized, UriKind.Absolute, out Uri? uri) || string.IsNullOrWhiteSpace(uri.Host) || uri.Port <= 0)
+        if (!Uri.TryCreate(normalized, UriKind.Absolute, out Uri? uri) || string.IsNullOrWhiteSpace(uri.Host) || uri.Port is < 1 or > 65535)
         {
             errorMessage = "Некорректная ссылка прокси. Пример: socks5://user:pass@1.2.3.4:1080";
             return false;
@@ -558,12 +602,31 @@ public static class VpsConfigParser
             user = Uri.UnescapeDataString(uri.UserInfo.Split(':')[0]);
         }
 
+        string cleanHost = uri.Host.Trim('[', ']');
+        if (!IsSafeSshUser(user) || !IsSafeSshHost(cleanHost))
+        {
+            errorMessage = "Некорректные имя пользователя или хост в SSH-ссылке (запрещены пробелы, кавычки и аргументы с дефиса).";
+            return false;
+        }
+
         int port = uri.Port > 0 ? uri.Port : 22;
+        if (port is < 1 or > 65535)
+        {
+            errorMessage = "Некорректный SSH-порт (допустимо 1..65535).";
+            return false;
+        }
+
         NameValueCollection query = HttpUtility.ParseQueryString(uri.Query);
         string? keyPath = query["key"];
-        string endpoint = $"{user}@{uri.Host}:{port}";
+        if (!string.IsNullOrWhiteSpace(keyPath) && !IsSafeSshKeyPath(keyPath))
+        {
+            errorMessage = "Некорректный путь SSH-ключа (?key=...).";
+            return false;
+        }
+
+        string endpoint = $"{user}@{cleanHost}:{port}";
         string name = string.IsNullOrWhiteSpace(uri.Fragment)
-            ? $"SSH ({uri.Host})"
+            ? $"SSH ({cleanHost})"
             : Uri.UnescapeDataString(uri.Fragment.TrimStart('#'));
 
         parsed = new ParsedVpsConfig(
@@ -574,7 +637,7 @@ public static class VpsConfigParser
             null,
             null,
             null,
-            new SshBridgeSpec(uri.Host, port, user, keyPath));
+            new SshBridgeSpec(cleanHost, port, user, keyPath));
         return true;
     }
 
@@ -584,7 +647,7 @@ public static class VpsConfigParser
         errorMessage = null;
         if (!Uri.TryCreate(uriText, UriKind.Absolute, out Uri? uri) ||
             string.IsNullOrWhiteSpace(uri.Host) ||
-            uri.Port <= 0 ||
+            uri.Port is < 1 or > 65535 ||
             string.IsNullOrWhiteSpace(uri.UserInfo))
         {
             errorMessage = "Некорректная VLESS-ссылка (нужны uuid, host и port).";
@@ -626,7 +689,7 @@ public static class VpsConfigParser
         errorMessage = null;
         if (!Uri.TryCreate(uriText, UriKind.Absolute, out Uri? uri) ||
             string.IsNullOrWhiteSpace(uri.Host) ||
-            uri.Port <= 0 ||
+            uri.Port is < 1 or > 65535 ||
             string.IsNullOrWhiteSpace(uri.UserInfo))
         {
             errorMessage = "Некорректная Trojan-ссылка.";
@@ -669,7 +732,7 @@ public static class VpsConfigParser
 
         if (!Uri.TryCreate(normalized, UriKind.Absolute, out Uri? uri) ||
             string.IsNullOrWhiteSpace(uri.Host) ||
-            uri.Port <= 0 ||
+            uri.Port is < 1 or > 65535 ||
             string.IsNullOrWhiteSpace(uri.UserInfo))
         {
             errorMessage = "Некорректная Hysteria2-ссылка.";
@@ -817,7 +880,7 @@ public static class VpsConfigParser
             string path = root.TryGetProperty("path", out JsonElement pathEl) ? (pathEl.GetString() ?? "/") : "/";
             string hostHeader = root.TryGetProperty("host", out JsonElement hhEl) ? (hhEl.GetString() ?? host) : host;
 
-            if (string.IsNullOrWhiteSpace(host) || port <= 0 || string.IsNullOrWhiteSpace(uuid))
+            if (string.IsNullOrWhiteSpace(host) || port is < 1 or > 65535 || string.IsNullOrWhiteSpace(uuid))
             {
                 errorMessage = "Некорректные поля add/port/id в vmess://.";
                 return false;
@@ -864,7 +927,7 @@ public static class VpsConfigParser
         errorMessage = null;
         if (!Uri.TryCreate(uriText, UriKind.Absolute, out Uri? uri) ||
             string.IsNullOrWhiteSpace(uri.Host) ||
-            uri.Port <= 0 ||
+            uri.Port is < 1 or > 65535 ||
             !uri.UserInfo.Contains(':'))
         {
             errorMessage = "Некорректная TUIC-ссылка.";
@@ -983,6 +1046,58 @@ public static class VpsConfigParser
         return lastColon > 0 ? endpoint[..lastColon].Trim('[', ']') : endpoint.Trim();
     }
 
+    internal static bool IsSafeSshUser(string? user)
+    {
+        if (string.IsNullOrWhiteSpace(user) || user.StartsWith('-'))
+        {
+            return false;
+        }
+
+        foreach (char c in user)
+        {
+            if (!(char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-'))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    internal static bool IsSafeSshHost(string? host)
+    {
+        if (string.IsNullOrWhiteSpace(host) || host.StartsWith('-'))
+        {
+            return false;
+        }
+
+        foreach (char c in host)
+        {
+            if (!(char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or ':'))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    internal static bool IsSafeSshKeyPath(string? keyPath)
+    {
+        if (string.IsNullOrWhiteSpace(keyPath))
+        {
+            return true;
+        }
+
+        string trimmed = keyPath.Trim();
+        if (trimmed.StartsWith('-'))
+        {
+            return false;
+        }
+
+        return !trimmed.Contains('"') && !trimmed.Contains('\r') && !trimmed.Contains('\n') && !trimmed.Contains('\0');
+    }
+
     private static bool TrySplitHostPort(string hostPort, out string host, out int port)
     {
         host = string.Empty;
@@ -994,7 +1109,9 @@ public static class VpsConfigParser
         }
 
         host = hostPort[..colon].Trim('[', ']');
-        return !string.IsNullOrWhiteSpace(host) && int.TryParse(hostPort[(colon + 1)..], out port) && port > 0;
+        return !string.IsNullOrWhiteSpace(host) &&
+               int.TryParse(hostPort[(colon + 1)..], out port) &&
+               port is >= 1 and <= 65535;
     }
 
     private static string NormalizeLineEndings(string text) =>

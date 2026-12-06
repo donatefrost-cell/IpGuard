@@ -32,6 +32,11 @@ public sealed class GitHubUpdateChecker
         Timeout = TimeSpan.FromSeconds(15)
     };
 
+    private static readonly HttpClient DownloadHttpClient = new()
+    {
+        Timeout = TimeSpan.FromMinutes(10)
+    };
+
     private readonly Func<string, CancellationToken, Task<string?>> _httpGetStringAsync;
     private readonly Func<string, string, CancellationToken, Task> _httpDownloadFileAsync;
 
@@ -142,6 +147,22 @@ public sealed class GitHubUpdateChecker
         }
     }
 
+    internal static bool IsAllowedGitHubUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url) ||
+            !Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) ||
+            uri.Scheme != Uri.UriSchemeHttps)
+        {
+            return false;
+        }
+
+        string host = uri.Host;
+        return host.Equals("github.com", StringComparison.OrdinalIgnoreCase) ||
+               host.EndsWith(".github.com", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals("githubusercontent.com", StringComparison.OrdinalIgnoreCase) ||
+               host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase);
+    }
+
     public async Task<(bool Ok, string Message)> DownloadAndStageUpdateAsync(
         UpdateCheckResult update,
         string stagingDir,
@@ -152,12 +173,19 @@ public sealed class GitHubUpdateChecker
             return (false, "В релизе на GitHub не найден zip-архив для скачивания.");
         }
 
-        if (!Uri.TryCreate(update.ZipDownloadUrl, UriKind.Absolute, out Uri? zipUri) ||
-            zipUri.Scheme != Uri.UriSchemeHttps ||
-            !zipUri.Host.EndsWith("github.com", StringComparison.OrdinalIgnoreCase) &&
-            !zipUri.Host.EndsWith("githubusercontent.com", StringComparison.OrdinalIgnoreCase))
+        if (!IsAllowedGitHubUrl(update.ZipDownloadUrl) || !Uri.TryCreate(update.ZipDownloadUrl, UriKind.Absolute, out Uri? zipUri))
         {
             return (false, "Отклонена неподтверждённая ссылка скачивания.");
+        }
+
+        if (string.IsNullOrWhiteSpace(update.Sha256SumsUrl))
+        {
+            return (false, "В релизе отсутствует SHA256SUMS.txt — обновление отклонено из соображений безопасности.");
+        }
+
+        if (!IsAllowedGitHubUrl(update.Sha256SumsUrl))
+        {
+            return (false, "Отклонена неподтверждённая ссылка на SHA256SUMS.txt.");
         }
 
         string tempDir = Path.Combine(Path.GetTempPath(), "IpGuard_Update_" + Guid.NewGuid().ToString("N"));
@@ -173,16 +201,15 @@ public sealed class GitHubUpdateChecker
         {
             await _httpDownloadFileAsync(update.ZipDownloadUrl, tempZip, ct).ConfigureAwait(false);
 
-            if (!string.IsNullOrWhiteSpace(update.Sha256SumsUrl))
+            string? sumsText = await _httpGetStringAsync(update.Sha256SumsUrl, ct).ConfigureAwait(false);
+            string? expectedHash = ExtractSha256ForAsset(sumsText, assetFileName);
+            if (expectedHash is null)
             {
-                string? sumsText = await _httpGetStringAsync(update.Sha256SumsUrl, ct).ConfigureAwait(false);
-                string? expectedHash = ExtractSha256ForAsset(sumsText, assetFileName);
-                if (expectedHash is null)
-                {
-                    return (false, $"Не удалось подтвердить SHA-256 для {assetFileName} в SHA256SUMS.txt.");
-                }
+                return (false, $"Не удалось подтвердить SHA-256 для {assetFileName} в SHA256SUMS.txt.");
+            }
 
-                await using FileStream fs = File.OpenRead(tempZip);
+            await using (FileStream fs = File.OpenRead(tempZip))
+            {
                 byte[] actualBytes = await SHA256.HashDataAsync(fs, ct).ConfigureAwait(false);
                 string actualHash = Convert.ToHexString(actualBytes).ToLowerInvariant();
                 if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
@@ -292,8 +319,8 @@ public sealed class GitHubUpdateChecker
     private static async Task DefaultDownloadFileAsync(string url, string destinationPath, CancellationToken ct)
     {
         using HttpRequestMessage req = new(HttpMethod.Get, url);
-        req.Headers.UserAgent.ParseAdd("IpGuard-Updater/1.1");
-        using HttpResponseMessage resp = await SharedHttpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        req.Headers.UserAgent.ParseAdd("IpGuard-Updater/1.2");
+        using HttpResponseMessage resp = await DownloadHttpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         await using Stream netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         await using FileStream fs = File.Create(destinationPath);

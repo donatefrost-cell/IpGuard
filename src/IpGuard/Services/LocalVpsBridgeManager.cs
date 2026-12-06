@@ -1,7 +1,10 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using IpGuard.Models;
 
@@ -15,13 +18,28 @@ namespace IpGuard.Services;
 public sealed class LocalVpsBridgeManager : IDisposable
 {
     private readonly object _sync = new();
+    private bool _isRunning;
     private CancellationTokenSource? _runCts;
     private TcpListener? _listener;
     private Task? _acceptLoopTask;
     private Process? _engineProcess;
     private string? _tempRunDir;
 
-    public bool IsRunning { get; private set; }
+    public LocalVpsBridgeManager()
+    {
+        CleanupStaleRunDirectories();
+    }
+
+    public bool IsRunning
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _isRunning && (_engineProcess is null || !SafeHasExited(_engineProcess));
+            }
+        }
+    }
     public int ListenPort { get; private set; }
     public string? LocalHttpProxyUrl => IsRunning && ListenPort > 0 ? $"http://127.0.0.1:{ListenPort}" : null;
     public string? ActiveProfileId { get; private set; }
@@ -42,13 +60,10 @@ public sealed class LocalVpsBridgeManager : IDisposable
         }
 
         Stop();
+        CleanupStaleRunDirectories();
 
-        string runDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "IpGuard",
-            "BridgeRun",
-            Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(runDir);
+        string runDir = Path.Combine(GetBridgeRunRoot(), Guid.NewGuid().ToString("N"));
+        EnsureRestrictedBridgeRunDirectory(runDir);
 
         int httpPort = AllocateFreeLoopbackPort();
         int socksPort = AllocateFreeLoopbackPort(exclude: httpPort);
@@ -76,7 +91,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
                     await File.WriteAllTextAsync(wgConfPath, parsed.ExtractedWgConf!, new UTF8Encoding(false), ct).ConfigureAwait(false);
                     await File.WriteAllTextAsync(proxyConfPath, VpsConfigParser.BuildAwgWireproxyConfig(wgConfPath, httpPort, socksPort), new UTF8Encoding(false), ct).ConfigureAwait(false);
 
-                    Process proc = SpawnEngineProcess(awgExe, $"-c \"{proxyConfPath}\"", runDir);
+                    Process proc = SpawnEngineProcess(awgExe, ["-c", proxyConfPath], runDir);
                     bool listening = await WaitForPortAsync(httpPort, proc, TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
                     if (!listening)
                     {
@@ -93,8 +108,9 @@ public sealed class LocalVpsBridgeManager : IDisposable
                         ListenPort = httpPort;
                         ActiveProfileId = profile.Id;
                         ActiveProfileName = profile.Name;
-                        IsRunning = true;
+                        _isRunning = true;
                     }
+                    AttachExitWatcher(proc);
                     started = true;
                     break;
                 }
@@ -112,7 +128,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
                     string sbJson = VpsConfigParser.BuildSingBoxRuntimeConfigJson(parsed.SingBoxOutboundJson!, httpPort);
                     await File.WriteAllTextAsync(sbConfPath, sbJson, new UTF8Encoding(false), ct).ConfigureAwait(false);
 
-                    Process proc = SpawnEngineProcess(sbExe, $"run -c \"{sbConfPath}\"", runDir);
+                    Process proc = SpawnEngineProcess(sbExe, ["run", "-c", sbConfPath], runDir);
                     bool listening = await WaitForPortAsync(httpPort, proc, TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
                     if (!listening)
                     {
@@ -129,8 +145,9 @@ public sealed class LocalVpsBridgeManager : IDisposable
                         ListenPort = httpPort;
                         ActiveProfileId = profile.Id;
                         ActiveProfileName = profile.Name;
-                        IsRunning = true;
+                        _isRunning = true;
                     }
+                    AttachExitWatcher(proc);
                     started = true;
                     break;
                 }
@@ -153,15 +170,18 @@ public sealed class LocalVpsBridgeManager : IDisposable
                         break;
                     }
 
-                    StringBuilder args = new();
-                    args.Append($"-N -D 127.0.0.1:{socksPort} -o ExitOnForwardFailure=yes -o BatchMode=yes -o ServerAliveInterval=15 -o StrictHostKeyChecking=accept-new -p {spec.Port} ");
-                    if (!string.IsNullOrWhiteSpace(spec.PrivateKeyPath))
+                    IReadOnlyList<string> sshArgs;
+                    try
                     {
-                        args.Append($"-i \"{spec.PrivateKeyPath}\" ");
+                        sshArgs = BuildSshArgumentList(spec, socksPort);
+                    }
+                    catch (Exception ex)
+                    {
+                        startErr = ex.Message;
+                        break;
                     }
 
-                    args.Append($"{spec.Username}@{spec.Host}");
-                    Process proc = SpawnEngineProcess(sshExe, args.ToString(), runDir);
+                    Process proc = SpawnEngineProcess(sshExe, sshArgs, runDir);
                     bool listening = await WaitForPortAsync(socksPort, proc, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
                     if (!listening)
                     {
@@ -172,6 +192,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
 
                     Uri localSocks = new($"socks5://127.0.0.1:{socksPort}");
                     StartLoopbackAdapterLocked(localSocks, httpPort, runDir, profile.Id, profile.Name, proc, cts);
+                    AttachExitWatcher(proc);
                     started = true;
                     break;
                 }
@@ -244,7 +265,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
                     {
                         try
                         {
-                            VpnGeoProfile? geo = await GeoIpLookup.LookupAsync(ip, CancellationToken.None).ConfigureAwait(false);
+                            VpnGeoProfile? geo = await GeoIpLookup.LookupAsync(ip, CancellationToken.None, proxyUrl).ConfigureAwait(false);
                             if (geo is not null)
                             {
                                 LastBridgeGeo = geo;
@@ -288,7 +309,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
             runDir = _tempRunDir;
             _tempRunDir = null;
 
-            IsRunning = false;
+            _isRunning = false;
             ListenPort = 0;
             ActiveProfileId = null;
             ActiveProfileName = null;
@@ -327,7 +348,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
             ListenPort = httpPort;
             ActiveProfileId = profileId;
             ActiveProfileName = profileName;
-            IsRunning = true;
+            _isRunning = true;
             _acceptLoopTask = Task.Run(() => AcceptLoopAsync(listener, upstreamProxyUri, cts.Token), cts.Token);
         }
     }
@@ -423,6 +444,11 @@ public sealed class LocalVpsBridgeManager : IDisposable
                 return;
             }
 
+            if (targetPort is < 1 or > 65535)
+            {
+                return;
+            }
+
             using TcpClient upstream = new() { NoDelay = true };
             await upstream.ConnectAsync(upstreamUri.Host, upstreamUri.Port, ct).ConfigureAwait(false);
             using NetworkStream upStream = upstream.GetStream();
@@ -440,8 +466,8 @@ public sealed class LocalVpsBridgeManager : IDisposable
                 }
                 else
                 {
-                    await upStream.WriteAsync(headerBuf.AsMemory(0, filled), ct).ConfigureAwait(false);
-                    trailingBodyLen = 0;
+                    string originHeaders = RewriteHttpRequestForOriginServer(headerText);
+                    await upStream.WriteAsync(Encoding.ASCII.GetBytes(originHeaders + "\r\n\r\n"), ct).ConfigureAwait(false);
                 }
             }
             else
@@ -456,9 +482,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
                 await upStream.WriteAsync(headerBuf.AsMemory(bodyOffset, trailingBodyLen), ct).ConfigureAwait(false);
             }
 
-            await Task.WhenAny(
-                clientStream.CopyToAsync(upStream, ct),
-                upStream.CopyToAsync(clientStream, ct)).ConfigureAwait(false);
+            await RelayBidirectionalAsync(ownedClient, upstream, clientStream, upStream, ct).ConfigureAwait(false);
         }
         catch
         {
@@ -508,12 +532,17 @@ public sealed class LocalVpsBridgeManager : IDisposable
             string[] creds = socksUri.UserInfo.Split(':', 2);
             byte[] uBytes = Encoding.UTF8.GetBytes(Uri.UnescapeDataString(creds[0]));
             byte[] pBytes = Encoding.UTF8.GetBytes(creds.Length > 1 ? Uri.UnescapeDataString(creds[1]) : string.Empty);
+            if (uBytes.Length > 255 || pBytes.Length > 255)
+            {
+                throw new IOException("SOCKS5 credentials exceed 255 bytes.");
+            }
+
             byte[] authReq = new byte[3 + uBytes.Length + pBytes.Length];
             authReq[0] = 0x01;
-            authReq[1] = (byte)Math.Min(255, uBytes.Length);
-            Buffer.BlockCopy(uBytes, 0, authReq, 2, authReq[1]);
-            authReq[2 + authReq[1]] = (byte)Math.Min(255, pBytes.Length);
-            Buffer.BlockCopy(pBytes, 0, authReq, 3 + authReq[1], authReq[2 + authReq[1]]);
+            authReq[1] = (byte)uBytes.Length;
+            Buffer.BlockCopy(uBytes, 0, authReq, 2, uBytes.Length);
+            authReq[2 + uBytes.Length] = (byte)pBytes.Length;
+            Buffer.BlockCopy(pBytes, 0, authReq, 3 + uBytes.Length, pBytes.Length);
 
             await s.WriteAsync(authReq, ct).ConfigureAwait(false);
             byte[] authResp = new byte[2];
@@ -529,15 +558,20 @@ public sealed class LocalVpsBridgeManager : IDisposable
         }
 
         byte[] hostBytes = Encoding.ASCII.GetBytes(destHost);
+        if (hostBytes.Length == 0 || hostBytes.Length > 255)
+        {
+            throw new IOException("Destination hostname length invalid for SOCKS5.");
+        }
+
         byte[] req = new byte[7 + hostBytes.Length];
         req[0] = 0x05;
         req[1] = 0x01; // CONNECT
         req[2] = 0x00;
         req[3] = 0x03; // DOMAINNAME -> resolves DNS remotely on the VPS
-        req[4] = (byte)Math.Min(255, hostBytes.Length);
-        Buffer.BlockCopy(hostBytes, 0, req, 5, req[4]);
-        req[5 + req[4]] = (byte)(destPort >> 8);
-        req[6 + req[4]] = (byte)(destPort & 0xFF);
+        req[4] = (byte)hostBytes.Length;
+        Buffer.BlockCopy(hostBytes, 0, req, 5, hostBytes.Length);
+        req[5 + hostBytes.Length] = (byte)(destPort >> 8);
+        req[6 + hostBytes.Length] = (byte)(destPort & 0xFF);
 
         await s.WriteAsync(req, ct).ConfigureAwait(false);
 
@@ -579,17 +613,293 @@ public sealed class LocalVpsBridgeManager : IDisposable
         return -1;
     }
 
-    private static Process SpawnEngineProcess(string exePath, string args, string workDir)
+    internal static string RewriteHttpRequestForOriginServer(string rawHeaders)
+    {
+        string[] lines = rawHeaders.Split("\r\n", StringSplitOptions.None);
+        if (lines.Length == 0)
+        {
+            return rawHeaders;
+        }
+
+        List<string> rewritten = [];
+        string[] firstParts = lines[0].Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
+        if (firstParts.Length == 3 && Uri.TryCreate(firstParts[1], UriKind.Absolute, out Uri? abs))
+        {
+            string pathAndQuery = string.IsNullOrEmpty(abs.PathAndQuery) ? "/" : abs.PathAndQuery;
+            rewritten.Add($"{firstParts[0]} {pathAndQuery} {firstParts[2]}");
+        }
+        else
+        {
+            rewritten.Add(lines[0]);
+        }
+
+        for (int i = 1; i < lines.Length; i++)
+        {
+            string headerLine = lines[i];
+            if (headerLine.StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase) ||
+                headerLine.StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            rewritten.Add(headerLine);
+        }
+
+        return string.Join("\r\n", rewritten);
+    }
+
+    private static async Task RelayBidirectionalAsync(
+        TcpClient client,
+        TcpClient upstream,
+        NetworkStream clientStream,
+        NetworkStream upStream,
+        CancellationToken ct)
+    {
+        Task c2u = Task.Run(async () =>
+        {
+            try
+            {
+                await clientStream.CopyToAsync(upStream, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Normal socket shutdown or cancellation.
+            }
+            finally
+            {
+                try { upstream.Client.Shutdown(SocketShutdown.Send); } catch { }
+            }
+        }, ct);
+
+        Task u2c = Task.Run(async () =>
+        {
+            try
+            {
+                await upStream.CopyToAsync(clientStream, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Normal socket shutdown or cancellation.
+            }
+            finally
+            {
+                try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
+            }
+        }, ct);
+
+        await Task.WhenAll(c2u, u2c).ConfigureAwait(false);
+    }
+
+    internal static IReadOnlyList<string> BuildSshArgumentList(SshBridgeSpec spec, int socksPort)
+    {
+        if (!VpsConfigParser.IsSafeSshUser(spec.Username) || !VpsConfigParser.IsSafeSshHost(spec.Host))
+        {
+            throw new InvalidOperationException("Некорректные имя пользователя или хост в SSH-ссылке.");
+        }
+
+        if (spec.Port is < 1 or > 65535)
+        {
+            throw new InvalidOperationException("Некорректный SSH-порт (допустимо 1..65535).");
+        }
+
+        if (!string.IsNullOrWhiteSpace(spec.PrivateKeyPath) && !VpsConfigParser.IsSafeSshKeyPath(spec.PrivateKeyPath))
+        {
+            throw new InvalidOperationException("Некорректный путь SSH-ключа.");
+        }
+
+        List<string> args =
+        [
+            "-N",
+            "-D",
+            $"127.0.0.1:{socksPort}",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-p",
+            spec.Port.ToString(CultureInfo.InvariantCulture)
+        ];
+
+        if (!string.IsNullOrWhiteSpace(spec.PrivateKeyPath))
+        {
+            args.Add("-i");
+            args.Add(spec.PrivateKeyPath.Trim());
+        }
+
+        args.Add("--");
+        args.Add($"{spec.Username}@{spec.Host}");
+        return args;
+    }
+
+    private static Process SpawnEngineProcess(string exePath, IReadOnlyList<string> args, string workDir)
     {
         ProcessStartInfo psi = new()
         {
             FileName = exePath,
-            Arguments = args,
             WorkingDirectory = workDir,
             UseShellExecute = false,
             CreateNoWindow = true
         };
+        foreach (string arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
         return Process.Start(psi) ?? throw new InvalidOperationException($"Не удалось запустить {Path.GetFileName(exePath)}.");
+    }
+
+    private void AttachExitWatcher(Process proc)
+    {
+        try
+        {
+            proc.EnableRaisingEvents = true;
+            proc.Exited += (_, _) => HandleEngineProcessExited(proc);
+            if (SafeHasExited(proc))
+            {
+                HandleEngineProcessExited(proc);
+            }
+        }
+        catch
+        {
+            // Ignore race if process exited immediately.
+        }
+    }
+
+    private void HandleEngineProcessExited(Process exitedProc)
+    {
+        TcpListener? listenerToStop = null;
+        CancellationTokenSource? ctsToCancel = null;
+        string? dirToDelete = null;
+        bool wasActive = false;
+
+        lock (_sync)
+        {
+            if (!ReferenceEquals(_engineProcess, exitedProc))
+            {
+                return;
+            }
+
+            wasActive = true;
+            _engineProcess = null;
+            listenerToStop = _listener;
+            _listener = null;
+            ctsToCancel = _runCts;
+            _runCts = null;
+            dirToDelete = _tempRunDir;
+            _tempRunDir = null;
+
+            _isRunning = false;
+            ListenPort = 0;
+            ActiveProfileId = null;
+            ActiveProfileName = null;
+            LastBridgeExitIp = null;
+            LastBridgeGeo = null;
+        }
+
+        if (!wasActive)
+        {
+            return;
+        }
+
+        try { ctsToCancel?.Cancel(); } catch { }
+        try { listenerToStop?.Stop(); } catch { }
+        try { exitedProc.Dispose(); } catch { }
+        try { ctsToCancel?.Dispose(); } catch { }
+        TryDeleteDirectory(dirToDelete);
+        StateChanged?.Invoke();
+    }
+
+    private static bool SafeHasExited(Process proc)
+    {
+        try
+        {
+            return proc.HasExited;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static string GetBridgeRunRoot() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IpGuard", "BridgeRun");
+
+    private static void EnsureRestrictedBridgeRunDirectory(string runDir)
+    {
+        Directory.CreateDirectory(runDir);
+        try
+        {
+            DirectoryInfo dirInfo = new(runDir);
+            DirectorySecurity security = dirInfo.GetAccessControl();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+
+            SecurityIdentifier? currentUser = WindowsIdentity.GetCurrent().User;
+            if (currentUser is not null)
+            {
+                security.AddAccessRule(new FileSystemAccessRule(
+                    currentUser,
+                    FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+            }
+
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+
+            security.AddAccessRule(new FileSystemAccessRule(
+                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+
+            dirInfo.SetAccessControl(security);
+        }
+        catch
+        {
+            // Ignore ACL adjustment errors on non-NTFS volumes.
+        }
+    }
+
+    private static void CleanupStaleRunDirectories()
+    {
+        string root = GetBridgeRunRoot();
+        if (!Directory.Exists(root))
+        {
+            return;
+        }
+
+        DateTime cutoff = DateTime.UtcNow.AddMinutes(-2);
+        try
+        {
+            foreach (string subDir in Directory.EnumerateDirectories(root))
+            {
+                try
+                {
+                    if (Directory.GetCreationTimeUtc(subDir) < cutoff)
+                    {
+                        Directory.Delete(subDir, recursive: true);
+                    }
+                }
+                catch
+                {
+                    // Skip active or locked directories.
+                }
+            }
+        }
+        catch
+        {
+            // Ignore enumeration failure.
+        }
     }
 
     private static async Task<bool> WaitForPortAsync(int port, Process proc, TimeSpan timeout, CancellationToken ct)

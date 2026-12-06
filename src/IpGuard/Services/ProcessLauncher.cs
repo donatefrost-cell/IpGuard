@@ -529,6 +529,10 @@ public static partial class ProcessLauncher
                 psi.Environment["HTTPS_PROXY"] = envOptions.ProxyServerUrl;
                 psi.Environment["ALL_PROXY"] = envOptions.ProxyServerUrl;
                 psi.Environment["NO_PROXY"] = "localhost,127.0.0.1,::1";
+                psi.Environment["http_proxy"] = envOptions.ProxyServerUrl;
+                psi.Environment["https_proxy"] = envOptions.ProxyServerUrl;
+                psi.Environment["all_proxy"] = envOptions.ProxyServerUrl;
+                psi.Environment["no_proxy"] = "localhost,127.0.0.1,::1";
             }
         }
 

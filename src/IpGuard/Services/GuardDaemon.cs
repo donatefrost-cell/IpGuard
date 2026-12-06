@@ -1126,13 +1126,8 @@ public sealed class GuardDaemon : IDisposable
             return (false, "Приложение не найдено в списке IpGuard.");
         }
 
-        string? tz = GetEffectiveTargetTimezone();
-        if (string.IsNullOrWhiteSpace(tz))
-        {
-            return (false, "Пояс VPN ещё не определён — выберите пояс во вкладке «VPN-щит и изоляция».");
-        }
-
         bool useBridge = snap.VpsBridgeEnabled && target.UseVpsBridge;
+        string? tz = null;
         string? bridgeProxyUrl = null;
         if (useBridge)
         {
@@ -1148,17 +1143,38 @@ public sealed class GuardDaemon : IDisposable
             }
 
             bridgeProxyUrl = _bridgeManager.LocalHttpProxyUrl;
-        }
-        else if (snap.ProtectionEnabled)
-        {
-            IpCheckResult check = await RefreshIpNowAsync(ct).ConfigureAwait(false);
-            if (!check.Success || !IsIpAllowed(check.DetectedIp))
+            VpnGeoProfile? bridgeGeo = _bridgeManager.LastBridgeGeo;
+            if (bridgeGeo is null && !string.IsNullOrWhiteSpace(bridgeCheck.DetectedIp))
             {
-                string reason = check.Success
-                    ? $"Текущий IP ({check.DetectedIp}) не совпадает с разрешённым VPS IP."
-                    : check.ErrorMessage ?? "Не удалось подтвердить внешний IP.";
-                return (false, $"Перезапуск отклонён: {reason}");
+                bridgeGeo = await GeoIpLookup.LookupAsync(bridgeCheck.DetectedIp, ct, bridgeProxyUrl).ConfigureAwait(false);
             }
+
+            tz = ResolveTargetTimezone(snap, bridgeGeo ?? CurrentVpnGeo);
+        }
+        else
+        {
+            tz = GetEffectiveTargetTimezone();
+            if (string.IsNullOrWhiteSpace(tz))
+            {
+                return (false, "Пояс VPN ещё не определён — выберите пояс во вкладке «VPN-щит и изоляция».");
+            }
+
+            if (snap.ProtectionEnabled)
+            {
+                IpCheckResult check = await RefreshIpNowAsync(ct).ConfigureAwait(false);
+                if (!check.Success || !IsIpAllowed(check.DetectedIp))
+                {
+                    string reason = check.Success
+                        ? $"Текущий IP ({check.DetectedIp}) не совпадает с разрешённым VPS IP."
+                        : check.ErrorMessage ?? "Не удалось подтвердить внешний IP.";
+                    return (false, $"Перезапуск отклонён: {reason}");
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(tz))
+        {
+            return (false, "Пояс VPS ещё не определён — выберите пояс во вкладке «VPN-щит и изоляция».");
         }
 
         GuardedApp launchedApp;

@@ -2857,10 +2857,11 @@ public partial class MainWindow : Window
             ToggleVpsBridgeRunButton.Content = "Запустить мост";
         }
 
+        string enginesDir = BridgeEngineDownloader.GetEnginesDirectory();
         bool hasAwg = File.Exists(BridgeEngineDownloader.GetAwgWireproxyPath());
         bool hasSing = File.Exists(BridgeEngineDownloader.GetSingBoxPath());
         BridgeEnginesStatusText.Text =
-            $"Ядра в %LOCALAPPDATA%\\IpGuard\\Engines: awg-wireproxy {(hasAwg ? "готов" : "не скачан")} • sing-box {(hasSing ? "готов" : "не скачан")}";
+            $"Ядра в {enginesDir}: awg-wireproxy {(hasAwg ? "готов" : "не скачан")} • sing-box {(hasSing ? "готов" : "не скачан")}";
 
         string? selectedId = cfg.ActiveVpsBridgeProfileId;
         if (string.IsNullOrWhiteSpace(selectedId) && cfg.VpsBridgeProfiles.Count > 0)
@@ -3037,9 +3038,10 @@ public partial class MainWindow : Window
         {
             IpCheckResult res = await _daemon.BridgeManager.CheckBridgeExternalIpAsync();
             VpnGeoProfile? geo = _daemon.BridgeManager.LastBridgeGeo;
+            string? proxyUrl = _daemon.BridgeManager.LocalHttpProxyUrl;
             if (res.Success && geo is null && !string.IsNullOrWhiteSpace(res.DetectedIp))
             {
-                geo = await GeoIpLookup.LookupAsync(res.DetectedIp);
+                geo = await GeoIpLookup.LookupAsync(res.DetectedIp, CancellationToken.None, proxyUrl);
             }
             string text = res.Success
                 ? $"Внешний IP через мост: {res.DetectedIp}" + (geo is not null ? $" ({geo.CountryCode}, {geo.CountryName}, TZ: {geo.IanaTimezone})" : string.Empty)
@@ -3085,7 +3087,14 @@ public partial class MainWindow : Window
             return;
         }
 
-        app.UseVpsBridge = cb.IsChecked == true;
+        bool desired = cb.IsChecked == true;
+        if (cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange($"Изменение маршрута для {app.DisplayName} (Мост VPS / Системный VPN)"))
+        {
+            cb.IsChecked = app.UseVpsBridge;
+            return;
+        }
+
+        app.UseVpsBridge = desired;
         await _daemon.ApplyConfigAsync(cfg);
         RefreshAll();
     }

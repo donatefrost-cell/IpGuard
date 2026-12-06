@@ -250,6 +250,49 @@ public sealed class ExtrasToolsTests : IDisposable
         Assert.False(zipReport.Findings[0].CanRemoveLine);
     }
 
+    [Fact]
+    public async Task GitHubUpdateChecker_RejectsEvilHosts_AndFailsClosedWithoutSha256Sums()
+    {
+        Assert.False(GitHubUpdateChecker.IsAllowedGitHubUrl("https://evilgithub.com/a/b.zip"));
+        Assert.False(GitHubUpdateChecker.IsAllowedGitHubUrl("http://github.com/a/b.zip"));
+        Assert.True(GitHubUpdateChecker.IsAllowedGitHubUrl("https://github.com/donatefrost-cell/IpGuard/releases/download/v1.2.1/IpGuard.zip"));
+        Assert.True(GitHubUpdateChecker.IsAllowedGitHubUrl("https://objects.githubusercontent.com/some/asset.zip"));
+
+        GitHubUpdateChecker checker = new(
+            httpGetStringAsync: (_, _) => Task.FromResult<string?>("deadbeef"),
+            httpDownloadFileAsync: (_, _, _) => Task.CompletedTask);
+
+        Directory.CreateDirectory(_tempDir);
+        string stagingDir = Path.Combine(_tempDir, "staging_sec");
+
+        UpdateCheckResult evilZip = new(
+            true, "1.2.0", "1.2.1", true, null,
+            "https://evilgithub.com/donatefrost-cell/IpGuard/releases/download/v1.2.1/IpGuard.zip",
+            "https://github.com/donatefrost-cell/IpGuard/releases/download/v1.2.1/SHA256SUMS.txt",
+            null, null);
+        (bool okEvil, string msgEvil) = await checker.DownloadAndStageUpdateAsync(evilZip, stagingDir);
+        Assert.False(okEvil);
+        Assert.Contains("Отклонена", msgEvil);
+
+        UpdateCheckResult missingSha = new(
+            true, "1.2.0", "1.2.1", true, null,
+            "https://github.com/donatefrost-cell/IpGuard/releases/download/v1.2.1/IpGuard.zip",
+            null,
+            null, null);
+        (bool okMissing, string msgMissing) = await checker.DownloadAndStageUpdateAsync(missingSha, stagingDir);
+        Assert.False(okMissing);
+        Assert.Contains("SHA256SUMS.txt", msgMissing);
+
+        UpdateCheckResult evilSha = new(
+            true, "1.2.0", "1.2.1", true, null,
+            "https://github.com/donatefrost-cell/IpGuard/releases/download/v1.2.1/IpGuard.zip",
+            "https://mygithub.com/SHA256SUMS.txt",
+            null, null);
+        (bool okEvilSha, string msgEvilSha) = await checker.DownloadAndStageUpdateAsync(evilSha, stagingDir);
+        Assert.False(okEvilSha);
+        Assert.Contains("SHA256SUMS.txt", msgEvilSha);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempDir))

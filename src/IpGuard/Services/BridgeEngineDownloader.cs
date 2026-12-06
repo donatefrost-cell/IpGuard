@@ -1,12 +1,14 @@
 using System.IO.Compression;
 using System.Net.Http;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 
 namespace IpGuard.Services;
 
 /// <summary>
 /// Downloads optional user-space bridge engines (awg-wireproxy for AmneziaWG/WireGuard and sing-box for
-/// VLESS/VMess/Trojan/Hysteria2/SS/TUIC) into %LOCALAPPDATA%\IpGuard\Engines with SHA-256 verification.
+/// VLESS/VMess/Trojan/Hysteria2/SS/TUIC) with pinned fail-closed SHA-256 verification and protected ACL storage.
 /// </summary>
 public static class BridgeEngineDownloader
 {
@@ -15,18 +17,71 @@ public static class BridgeEngineDownloader
         $"https://github.com/bropines/awg-wireproxy/releases/download/v{AwgWireproxyVersion}/awg-wireproxy_{AwgWireproxyVersion}_windows_amd64.zip";
     public const string AwgWireproxyChecksumsUrl =
         $"https://github.com/bropines/awg-wireproxy/releases/download/v{AwgWireproxyVersion}/checksums.txt";
+    public const string AwgWireproxyExpectedSha256 = "6d86151aea7befce55ebb2a1b74e0ccaf553c4ae44f224a4e4ceb0c8362ebd40";
 
     public const string SingBoxVersion = "1.14.8";
     public const string SingBoxZipUrl =
         $"https://github.com/SagerNet/sing-box/releases/download/v{SingBoxVersion}/sing-box-{SingBoxVersion}-windows-amd64.zip";
+    public const string SingBoxExpectedSha256 = "2d92eebbfe43cba7830eabac506309a97bf7ba6b2e8ba54543dc49baf3fb84f6";
 
     private static readonly HttpClient Client = new()
     {
-        Timeout = TimeSpan.FromMinutes(2)
+        Timeout = TimeSpan.FromMinutes(3)
     };
 
     public static string GetEnginesDirectory() =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IpGuard", "Engines");
+        ElevationHelper.IsAdministrator()
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "IpGuard", "Engines")
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IpGuard", "Engines");
+
+    public static string EnsureSecureEnginesDirectory()
+    {
+        string dir = GetEnginesDirectory();
+        Directory.CreateDirectory(dir);
+
+        if (ElevationHelper.IsAdministrator())
+        {
+            try
+            {
+                DirectoryInfo dirInfo = new(dir);
+                DirectorySecurity security = dirInfo.GetAccessControl();
+                security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+
+                SecurityIdentifier systemSid = new(WellKnownSidType.LocalSystemSid, null);
+                SecurityIdentifier adminsSid = new(WellKnownSidType.BuiltinAdministratorsSid, null);
+                SecurityIdentifier usersSid = new(WellKnownSidType.BuiltinUsersSid, null);
+
+                security.AddAccessRule(new FileSystemAccessRule(
+                    systemSid,
+                    FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+
+                security.AddAccessRule(new FileSystemAccessRule(
+                    adminsSid,
+                    FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+
+                security.AddAccessRule(new FileSystemAccessRule(
+                    usersSid,
+                    FileSystemRights.ReadAndExecute,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+
+                dirInfo.SetAccessControl(security);
+            }
+            catch
+            {
+                // Ignore ACL restriction errors on non-NTFS volumes.
+            }
+        }
+
+        return dir;
+    }
 
     public static string GetAwgWireproxyPath()
     {
@@ -55,6 +110,7 @@ public static class BridgeEngineDownloader
         return await DownloadAndExtractExeAsync(
             AwgWireproxyZipUrl,
             AwgWireproxyChecksumsUrl,
+            AwgWireproxyExpectedSha256,
             $"awg-wireproxy_{AwgWireproxyVersion}_windows_amd64.zip",
             candidateNames: ["awg-wireproxy.exe", "wireproxy.exe"],
             targetFileName: "awg-wireproxy.exe",
@@ -72,6 +128,7 @@ public static class BridgeEngineDownloader
         return await DownloadAndExtractExeAsync(
             SingBoxZipUrl,
             checksumsUrl: null,
+            SingBoxExpectedSha256,
             $"sing-box-{SingBoxVersion}-windows-amd64.zip",
             candidateNames: ["sing-box.exe"],
             targetFileName: "sing-box.exe",
@@ -81,13 +138,18 @@ public static class BridgeEngineDownloader
     private static async Task<(bool Ok, string? ExePath, string Message)> DownloadAndExtractExeAsync(
         string zipUrl,
         string? checksumsUrl,
+        string expectedSha256,
         string zipAssetName,
         IReadOnlyList<string> candidateNames,
         string targetFileName,
         CancellationToken ct)
     {
-        string enginesDir = GetEnginesDirectory();
-        Directory.CreateDirectory(enginesDir);
+        if (string.IsNullOrWhiteSpace(expectedSha256) || expectedSha256.Length != 64)
+        {
+            return (false, null, $"Отсутствует эталонная контрольная сумма SHA-256 для {targetFileName}.");
+        }
+
+        string enginesDir = EnsureSecureEnginesDirectory();
         string tempDir = Path.Combine(Path.GetTempPath(), "IpGuard_Engine_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
         string tempZip = Path.Combine(tempDir, zipAssetName);
@@ -106,26 +168,32 @@ public static class BridgeEngineDownloader
                 await netStream.CopyToAsync(fs, ct).ConfigureAwait(false);
             }
 
+            string actualHash;
+            await using (FileStream fsCheck = File.OpenRead(tempZip))
+            {
+                actualHash = Convert.ToHexString(await SHA256.HashDataAsync(fsCheck, ct).ConfigureAwait(false)).ToLowerInvariant();
+            }
+
+            if (!string.Equals(actualHash, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, null, $"SHA-256 ядра {targetFileName} не совпала с эталоном.");
+            }
+
             if (!string.IsNullOrWhiteSpace(checksumsUrl))
             {
                 using HttpRequestMessage cReq = new(HttpMethod.Get, checksumsUrl);
                 cReq.Headers.UserAgent.ParseAdd("IpGuard-EngineDownloader/1.2");
                 using HttpResponseMessage cResp = await Client.SendAsync(cReq, ct).ConfigureAwait(false);
-                if (cResp.IsSuccessStatusCode)
+                if (!cResp.IsSuccessStatusCode)
                 {
-                    string sums = await cResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-                    string? expected = GitHubUpdateChecker.ExtractSha256ForAsset(sums, zipAssetName);
-                    if (expected is null)
-                    {
-                        return (false, null, $"Не найдена SHA-256 запись для {zipAssetName}.");
-                    }
+                    return (false, null, $"Не удалось скачать checksums.txt для {targetFileName} (HTTP {(int)cResp.StatusCode}).");
+                }
 
-                    await using FileStream fsCheck = File.OpenRead(tempZip);
-                    string actual = Convert.ToHexString(await SHA256.HashDataAsync(fsCheck, ct).ConfigureAwait(false)).ToLowerInvariant();
-                    if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return (false, null, $"SHA-256 ядра {targetFileName} не совпала.");
-                    }
+                string sums = await cResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                string? checksumsEntry = GitHubUpdateChecker.ExtractSha256ForAsset(sums, zipAssetName);
+                if (checksumsEntry is null || !string.Equals(actualHash, checksumsEntry, StringComparison.OrdinalIgnoreCase))
+                {
+                    return (false, null, $"Контрольная сумма в checksums.txt для {targetFileName} не совпала.");
                 }
             }
 

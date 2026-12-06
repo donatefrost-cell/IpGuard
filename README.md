@@ -6,7 +6,7 @@
 
 ## Скачать готовую сборку (Windows 10/11 x64)
 
-- **[Скачать последний релиз (IpGuard-v1.2.0-win-x64.zip)](https://github.com/donatefrost-cell/IpGuard/releases/latest)**
+- **[Скачать последний релиз (IpGuard-v1.2.1-win-x64.zip)](https://github.com/donatefrost-cell/IpGuard/releases/latest)**
 - Сборка полностью автономная (self-contained): устанавливать `.NET Runtime` не требуется.
 
 ---
@@ -24,7 +24,7 @@
 
 ## Быстрый старт (для пользователей)
 
-1. Скачайте [`IpGuard-v1.2.0-win-x64.zip`](https://github.com/donatefrost-cell/IpGuard/releases/latest) и распакуйте архив в любую удобную папку.
+1. Скачайте [`IpGuard-v1.2.1-win-x64.zip`](https://github.com/donatefrost-cell/IpGuard/releases/latest) и распакуйте архив в любую удобную папку.
 2. Запустите `Запустить IpGuard.bat` (или `app\IpGuard.exe`).
 3. Подтвердите запрос UAC (права администратора нужны для IFEO-перехвата и правил Windows Firewall).
 4. Подключитесь к нужному VPN-серверу.
