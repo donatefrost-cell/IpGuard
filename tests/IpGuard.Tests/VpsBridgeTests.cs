@@ -434,4 +434,96 @@ public sealed class VpsBridgeTests
         Assert.DoesNotContain("= on", parsed.ExtractedWgConf!, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("= off", parsed.ExtractedWgConf!, StringComparison.OrdinalIgnoreCase);
     }
+
+    private sealed class FakeBridgeSystemProxyBackend : ISystemProxyBackend
+    {
+        public string? AutoConfigUrl { get; set; }
+        public bool ManualEnabled { get; set; }
+        public string? ManualServer { get; set; }
+        public string? ManualOverride { get; set; }
+
+        public string? GetAutoConfigUrl() => AutoConfigUrl;
+        public bool SetAutoConfigUrl(string? url)
+        {
+            AutoConfigUrl = url;
+            return true;
+        }
+
+        public (bool Enabled, string? ProxyServer) GetManualProxySettings() => (ManualEnabled, ManualServer);
+
+        public (bool Enabled, string? ProxyServer, string? ProxyOverride) GetFullManualProxySettings() =>
+            (ManualEnabled, ManualServer, ManualOverride);
+
+        public bool SetManualProxySettings(bool enabled, string? proxyServer, string? proxyOverride)
+        {
+            ManualEnabled = enabled;
+            ManualServer = proxyServer;
+            ManualOverride = proxyOverride;
+            return true;
+        }
+    }
+
+    [Fact]
+    public void SiteGuardProxy_BuildPacScript_FailClosedUpstream_OmitsDirectFallback()
+    {
+        string pacAllowDirect = SiteGuardProxy.BuildPacScript(["claude.ai"], 47821, "127.0.0.1:10808", failClosedUpstream: false);
+        Assert.Contains("return \"PROXY 127.0.0.1:10808; DIRECT\";", pacAllowDirect, StringComparison.Ordinal);
+
+        string pacFailClosed = SiteGuardProxy.BuildPacScript(["claude.ai"], 47821, "127.0.0.1:10808", failClosedUpstream: true);
+        Assert.Contains("return \"PROXY 127.0.0.1:10808\";", pacFailClosed, StringComparison.Ordinal);
+        Assert.DoesNotContain("PROXY 127.0.0.1:10808; DIRECT", pacFailClosed, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SiteGuardProxy_ApplyAndCleanupOwnedBridgeSystemProxy_RestoresPreviousSettings()
+    {
+        FakeBridgeSystemProxyBackend backend = new()
+        {
+            ManualEnabled = true,
+            ManualServer = "corp-proxy.local:3128",
+            ManualOverride = "*.internal"
+        };
+
+        bool owned = false;
+        bool prevEnabled = false;
+        string? prevServer = null;
+        string? prevOverride = null;
+
+        bool applied = SiteGuardProxy.ApplyOwnedBridgeSystemProxy(
+            true,
+            "127.0.0.1:10808",
+            ref owned,
+            ref prevEnabled,
+            ref prevServer,
+            ref prevOverride,
+            backend);
+
+        Assert.True(applied);
+        Assert.True(owned);
+        Assert.True(backend.ManualEnabled);
+        Assert.Equal("127.0.0.1:10808", backend.ManualServer);
+        Assert.Equal(SiteGuardProxy.BridgeProxyOverride, backend.ManualOverride);
+
+        bool cleaned = SiteGuardProxy.CleanupOwnedSystemProxy(
+            ref owned,
+            ref prevEnabled,
+            ref prevServer,
+            ref prevOverride,
+            backend);
+
+        Assert.True(cleaned);
+        Assert.False(owned);
+        Assert.True(backend.ManualEnabled);
+        Assert.Equal("corp-proxy.local:3128", backend.ManualServer);
+        Assert.Equal("*.internal", backend.ManualOverride);
+    }
+
+    [Fact]
+    public void GuardConfig_BridgeWholeDeviceMode_DefaultsToFalse_AndPreferredPortsAreFixed()
+    {
+        GuardConfig cfg = new();
+        Assert.False(cfg.BridgeWholeDeviceMode);
+        Assert.Equal(10808, LocalVpsBridgeManager.PreferredHttpPort);
+        Assert.Equal(10809, LocalVpsBridgeManager.PreferredSocksPort);
+    }
 }

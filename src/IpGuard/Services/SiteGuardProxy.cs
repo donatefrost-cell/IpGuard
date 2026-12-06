@@ -44,6 +44,14 @@ public interface ISystemProxyBackend
     string? GetAutoConfigUrl();
     bool SetAutoConfigUrl(string? url);
     (bool Enabled, string? ProxyServer) GetManualProxySettings();
+
+    (bool Enabled, string? ProxyServer, string? ProxyOverride) GetFullManualProxySettings()
+    {
+        (bool enabled, string? server) = GetManualProxySettings();
+        return (enabled, server, null);
+    }
+
+    bool SetManualProxySettings(bool enabled, string? proxyServer, string? proxyOverride) => false;
 }
 
 public sealed class WindowsSystemProxyBackend : ISystemProxyBackend
@@ -159,24 +167,83 @@ public sealed class WindowsSystemProxyBackend : ISystemProxyBackend
         }
     }
 
-    public (bool Enabled, string? ProxyServer) GetManualProxySettings()
+    public (bool Enabled, string? ProxyServer, string? ProxyOverride) GetFullManualProxySettings()
     {
         try
         {
             using RegistryKey? key = Registry.CurrentUser.OpenSubKey(InternetSettingsPath, writable: false);
             if (key is null)
             {
-                return (false, null);
+                return (false, null, null);
             }
 
             int enabled = key.GetValue("ProxyEnable") is int v ? v : 0;
             string? server = key.GetValue("ProxyServer") as string;
-            return (enabled != 0 && !string.IsNullOrWhiteSpace(server), server);
+            string? over = key.GetValue("ProxyOverride") as string;
+            return (enabled != 0 && !string.IsNullOrWhiteSpace(server), server, over);
         }
         catch
         {
-            return (false, null);
+            return (false, null, null);
         }
+    }
+
+    public bool SetManualProxySettings(bool enabled, string? proxyServer, string? proxyOverride)
+    {
+        try
+        {
+            using RegistryKey? key = Registry.CurrentUser.OpenSubKey(InternetSettingsPath, writable: true)
+                                    ?? Registry.CurrentUser.CreateSubKey(InternetSettingsPath, writable: true);
+            if (key is null)
+            {
+                return false;
+            }
+
+            string? cleanServer = string.IsNullOrWhiteSpace(proxyServer) ? null : proxyServer.Trim();
+            string? cleanOverride = string.IsNullOrWhiteSpace(proxyOverride) ? null : proxyOverride.Trim();
+            bool finalEnabled = enabled && !string.IsNullOrWhiteSpace(cleanServer);
+
+            key.SetValue("ProxyEnable", finalEnabled ? 1 : 0, RegistryValueKind.DWord);
+            if (cleanServer is null)
+            {
+                key.DeleteValue("ProxyServer", throwOnMissingValue: false);
+            }
+            else
+            {
+                key.SetValue("ProxyServer", cleanServer, RegistryValueKind.String);
+            }
+
+            if (cleanOverride is null)
+            {
+                key.DeleteValue("ProxyOverride", throwOnMissingValue: false);
+            }
+            else
+            {
+                key.SetValue("ProxyOverride", cleanOverride, RegistryValueKind.String);
+            }
+
+            string? autoConfigUrl = key.GetValue("AutoConfigURL") as string;
+            string? cleanAutoUrl = string.IsNullOrWhiteSpace(autoConfigUrl) ? null : autoConfigUrl.Trim();
+            uint flags = ProxyTypeDirect
+                | (finalEnabled ? ProxyTypeProxy : 0u)
+                | (cleanAutoUrl is not null ? ProxyTypeAutoProxyUrl : 0u);
+            ApplyPerConnectionAutoConfig(flags, cleanAutoUrl ?? string.Empty);
+
+            _ = InternetSetOptionW(nint.Zero, InternetOptionSettingsChanged, nint.Zero, 0);
+            _ = InternetSetOptionW(nint.Zero, InternetOptionRefresh, nint.Zero, 0);
+            _ = SendNotifyMessageW(HwndBroadcast, WmSettingChange, nint.Zero, "InternetSettings");
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public (bool Enabled, string? ProxyServer) GetManualProxySettings()
+    {
+        (bool enabled, string? server, _) = GetFullManualProxySettings();
+        return (enabled, server);
     }
 
     [StructLayout(LayoutKind.Explicit)]
@@ -216,9 +283,13 @@ public sealed class WindowsSystemProxyBackend : ISystemProxyBackend
 public sealed partial class SiteGuardProxy : IDisposable
 {
     public const int DefaultPreferredPort = 47821;
+    public const string BridgeProxyOverride = "localhost;127.0.0.1;[::1];<local>";
     private const int MaxHeaderBytes = 16 * 1024;
     private const int MaxConcurrentConnections = 512;
     private static readonly TimeSpan IoTimeout = TimeSpan.FromSeconds(10);
+    private volatile bool _failClosedUpstream;
+
+    public void SetFailClosedUpstream(bool failClosed) => _failClosedUpstream = failClosed;
 
     public static readonly IReadOnlyList<SiteDomainPack> BuiltInPacks =
     [
@@ -623,7 +694,8 @@ public sealed partial class SiteGuardProxy : IDisposable
     public static string BuildPacScript(
         IEnumerable<string> domains,
         int port,
-        string? upstreamProxyHostPort = null)
+        string? upstreamProxyHostPort = null,
+        bool failClosedUpstream = false)
     {
         List<string> normalized = domains
             .Select(NormalizeDomain)
@@ -654,7 +726,8 @@ public sealed partial class SiteGuardProxy : IDisposable
             string safeUpstream = upstreamProxyHostPort.Replace("\"", string.Empty, StringComparison.Ordinal)
                                                        .Replace("\r", string.Empty, StringComparison.Ordinal)
                                                        .Replace("\n", string.Empty, StringComparison.Ordinal);
-            sb.Append("  return \"PROXY ").Append(safeUpstream).AppendLine("; DIRECT\";");
+            sb.Append("  return \"PROXY ").Append(safeUpstream)
+              .AppendLine(failClosedUpstream ? "\";" : "; DIRECT\";");
         }
         else
         {
@@ -663,6 +736,97 @@ public sealed partial class SiteGuardProxy : IDisposable
 
         sb.AppendLine("}");
         return sb.ToString();
+    }
+
+    public static bool IsOwnedBridgeProxyServer(string? server) =>
+        !string.IsNullOrWhiteSpace(server) &&
+        server.Trim().StartsWith("127.0.0.1:", StringComparison.OrdinalIgnoreCase);
+
+    public static bool ApplyOwnedBridgeSystemProxy(
+        bool enable,
+        string? bridgeHostPort,
+        ref bool ownedManualProxy,
+        ref bool previousEnabled,
+        ref string? previousServer,
+        ref string? previousOverride,
+        ISystemProxyBackend? backend = null)
+    {
+        if (!enable || string.IsNullOrWhiteSpace(bridgeHostPort))
+        {
+            return CleanupOwnedSystemProxy(ref ownedManualProxy, ref previousEnabled, ref previousServer, ref previousOverride, backend);
+        }
+
+        ISystemProxyBackend proxyBackend = backend ?? new WindowsSystemProxyBackend();
+        (bool curEnabled, string? curServer, string? curOverride) = proxyBackend.GetFullManualProxySettings();
+
+        if (!ownedManualProxy && !IsOwnedBridgeProxyServer(curServer))
+        {
+            previousEnabled = curEnabled;
+            previousServer = curServer;
+            previousOverride = curOverride;
+        }
+
+        string target = bridgeHostPort.Trim();
+        if (curEnabled &&
+            string.Equals(curServer, target, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(curOverride, BridgeProxyOverride, StringComparison.OrdinalIgnoreCase))
+        {
+            ownedManualProxy = true;
+            return true;
+        }
+
+        bool ok = proxyBackend.SetManualProxySettings(true, target, BridgeProxyOverride);
+        if (ok)
+        {
+            ownedManualProxy = true;
+        }
+
+        return ok;
+    }
+
+    public static bool CleanupOwnedSystemProxy(
+        ref bool ownedManualProxy,
+        ref bool previousEnabled,
+        ref string? previousServer,
+        ref string? previousOverride,
+        ISystemProxyBackend? backend = null)
+    {
+        ISystemProxyBackend proxyBackend = backend ?? new WindowsSystemProxyBackend();
+        (bool curEnabled, string? curServer, string? curOverride) = proxyBackend.GetFullManualProxySettings();
+
+        bool looksOwnedOrCrashLeftover = ownedManualProxy ||
+            string.Equals(curServer?.Trim(), $"127.0.0.1:{LocalVpsBridgeManager.PreferredHttpPort}", StringComparison.OrdinalIgnoreCase);
+        if (!looksOwnedOrCrashLeftover)
+        {
+            return false;
+        }
+
+        bool restoreEnabled = ownedManualProxy && previousEnabled && !IsOwnedBridgeProxyServer(previousServer);
+        string? restoreServer = ownedManualProxy && !IsOwnedBridgeProxyServer(previousServer) ? previousServer : null;
+        string? restoreOverride = ownedManualProxy && !IsOwnedBridgeProxyServer(previousServer) ? previousOverride : null;
+
+        bool alreadyClean = curEnabled == restoreEnabled &&
+                            string.Equals(curServer, restoreServer, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(curOverride, restoreOverride, StringComparison.OrdinalIgnoreCase);
+        if (alreadyClean)
+        {
+            ownedManualProxy = false;
+            previousEnabled = false;
+            previousServer = null;
+            previousOverride = null;
+            return true;
+        }
+
+        bool ok = proxyBackend.SetManualProxySettings(restoreEnabled, restoreServer, restoreOverride);
+        if (ok)
+        {
+            ownedManualProxy = false;
+            previousEnabled = false;
+            previousServer = null;
+            previousOverride = null;
+        }
+
+        return ok;
     }
 
     public static bool CleanupOwnedSystemPac(
@@ -968,7 +1132,7 @@ public sealed partial class SiteGuardProxy : IDisposable
             ? $"{upHost}:{upPort}"
             : null;
 
-        string pacBody = BuildPacScript(domainsSnapshot, ListenPort, upstream);
+        string pacBody = BuildPacScript(domainsSnapshot, ListenPort, upstream, _failClosedUpstream);
         byte[] bodyBytes = Encoding.ASCII.GetBytes(pacBody);
         string header =
             "HTTP/1.1 200 OK\r\n" +

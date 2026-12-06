@@ -543,8 +543,22 @@ public partial class MainWindow : Window
         // IP status
         IpCheckResult? ip = _daemon.LastIpCheck;
         bool ipMatches = ip is { Success: true } && _daemon.IsIpAllowed(ip.DetectedIp);
+        bool wholeDeviceBridgeActive = _daemon.BridgeManager.IsRunning &&
+                                       cfg.VpsBridgeEnabled &&
+                                       cfg.BridgeWholeDeviceMode &&
+                                       !string.IsNullOrWhiteSpace(_daemon.BridgeManager.LastBridgeExitIp);
 
-        if (ip is null)
+        if (wholeDeviceBridgeActive)
+        {
+            CurrentIpValueText.Text = _daemon.BridgeManager.LastBridgeExitIp!;
+            CurrentIpValueText.Foreground = BrushGreenDot;
+            IpMatchBadge.Background = BrushGreenBg;
+            IpMatchBadge.BorderBrush = BrushGreenBorder;
+            IpMatchDot.Fill = BrushGreenIcon;
+            IpMatchBadgeText.Text = "Мост VPS • Весь ПК";
+            IpMatchBadgeText.Foreground = BrushGreenText;
+        }
+        else if (ip is null)
         {
             CurrentIpValueText.Text = "Проверяю...";
             CurrentIpValueText.Foreground = BrushMutedText;
@@ -2842,6 +2856,7 @@ public partial class MainWindow : Window
     private void RefreshExtrasBridgeSection(GuardConfig cfg)
     {
         VpsBridgeEnabledCheck.IsChecked = cfg.VpsBridgeEnabled;
+        BridgeWholeDeviceCheck.IsChecked = cfg.BridgeWholeDeviceMode;
 
         string? selectedId = cfg.ActiveVpsBridgeProfileId;
         if (string.IsNullOrWhiteSpace(selectedId) && cfg.VpsBridgeProfiles.Count > 0)
@@ -2879,9 +2894,11 @@ public partial class MainWindow : Window
                 : $"Активен • {exitIp}";
 
             VpsBridgeHeroDot.Fill = BrushGreenDot;
+            int socksPort = _daemon.BridgeManager.SocksListenPort;
+            string socksPart = socksPort > 0 ? $" (SOCKS5 :{socksPort})" : string.Empty;
             string geoPart = bridgeGeo is not null ? $" • {bridgeGeo.CountryCode} ({bridgeGeo.IanaTimezone})" : string.Empty;
             string ipPart = !string.IsNullOrWhiteSpace(exitIp) ? $" • IP {exitIp}" : string.Empty;
-            VpsBridgeHeroSubtitle.Text = $"127.0.0.1:{port}{ipPart}{geoPart}";
+            VpsBridgeHeroSubtitle.Text = $"127.0.0.1:{port}{socksPart}{ipPart}{geoPart}";
 
             ToggleVpsBridgeRunButton.Content = "Отключить";
             ToggleVpsBridgeRunButton.Style = FindResource("DangerButton") as Style;
@@ -2942,7 +2959,11 @@ public partial class MainWindow : Window
             ? cfg.GuardedApps
             : cfg.GuardedApps.Where(a => a.UseVpsBridge).ToList();
 
-        if (cfg.GuardedApps.Count == 0)
+        if (cfg.BridgeWholeDeviceMode)
+        {
+            BridgeAppsSummaryText.Text = $"Весь трафик устройства через мост + все программы ({cfg.GuardedApps.Count}) под замком 127.0.0.1";
+        }
+        else if (cfg.GuardedApps.Count == 0)
         {
             BridgeAppsSummaryText.Text = "Нет добавленных программ во вкладке «Защита и приложения»";
         }
@@ -3262,5 +3283,75 @@ public partial class MainWindow : Window
                 : $"Выбрано приложений для моста: {dlg.SelectedAppIds.Count} из {cfg.GuardedApps.Count}.",
             isSuccess: true);
         RefreshAll();
+    }
+
+    private async void BridgeWholeDeviceCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = BridgeWholeDeviceCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        if (!desired && cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Выключение режима «Весь трафик устройства» через мост VPS"))
+        {
+            BridgeWholeDeviceCheck.IsChecked = cfg.BridgeWholeDeviceMode;
+            return;
+        }
+
+        cfg.BridgeWholeDeviceMode = desired;
+        if (desired && !cfg.VpsBridgeEnabled)
+        {
+            cfg.VpsBridgeEnabled = true;
+        }
+
+        await _daemon.ApplyConfigAsync(cfg);
+
+        if (desired)
+        {
+            VpsBridgeProfile? active = cfg.VpsBridgeProfiles.FirstOrDefault(p => string.Equals(p.Id, cfg.ActiveVpsBridgeProfileId, StringComparison.Ordinal))
+                ?? cfg.VpsBridgeProfiles.FirstOrDefault();
+            if (active is null)
+            {
+                ShowVpsBridgeBanner("Сначала добавьте конфиг ниже, затем нажмите «Подключить».", isError: true);
+            }
+            else if (!_daemon.BridgeManager.IsRunning)
+            {
+                ShowVpsBridgeBanner($"Запускаю мост «{active.Name}» для всего устройства...");
+                (bool ok, _, string msg) = await _daemon.BridgeManager.StartAsync(active);
+                ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok);
+            }
+            else
+            {
+                ShowVpsBridgeBanner($"Весь трафик устройства переведён на локальный мост 127.0.0.1:{_daemon.BridgeManager.ListenPort} (без утечек при отключении).", isSuccess: true);
+            }
+        }
+        else
+        {
+            ShowVpsBridgeBanner("Режим «Весь трафик устройства» выключен, системный прокси восстановлен (под замком остаются защищённые приложения).");
+        }
+
+        RefreshAll();
+    }
+
+    private void ConfigureTelegramProxy_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_daemon.BridgeManager.IsRunning || _daemon.BridgeManager.ListenPort <= 0)
+        {
+            ShowVpsBridgeBanner("Сначала нажмите «Подключить», чтобы поднять локальный порт моста для Telegram.", isError: true);
+            return;
+        }
+
+        int socksPort = _daemon.BridgeManager.SocksListenPort;
+        string deepLink = socksPort > 0
+            ? $"tg://socks?server=127.0.0.1&port={socksPort}"
+            : $"tg://http?server=127.0.0.1&port={_daemon.BridgeManager.ListenPort}";
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(deepLink) { UseShellExecute = true });
+            string label = socksPort > 0 ? $"SOCKS5 127.0.0.1:{socksPort}" : $"HTTP 127.0.0.1:{_daemon.BridgeManager.ListenPort}";
+            ShowVpsBridgeBanner($"Открыто окно подключения прокси в Telegram ({label}) — нажмите «Подключить» в самом Telegram (настраивается один раз, порт постоянный).", isSuccess: true);
+        }
+        catch (Exception ex)
+        {
+            ShowVpsBridgeBanner($"Не удалось открыть ссылку {deepLink}: {ex.Message}", isError: true);
+        }
     }
 }

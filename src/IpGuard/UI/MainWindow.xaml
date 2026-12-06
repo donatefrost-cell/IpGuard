@@ -1503,7 +1503,7 @@
                                         Padding="9,3"
                                         VerticalAlignment="Top">
                                     <TextBlock x:Name="AppVersionBadgeText"
-                                               Text="v1.2.2"
+                                               Text="v1.2.4"
                                                FontFamily="Consolas"
                                                FontSize="11.5"
                                                FontWeight="SemiBold"
@@ -1799,8 +1799,14 @@
                             <CheckBox x:Name="VpsBridgeEnabledCheck"
                                       Style="{StaticResource ToggleSwitchCheckBox}"
                                       Content="Включить маршрут через локальный мост VPS (127.0.0.1)"
-                                      Margin="0,0,0,10"
+                                      Margin="0,0,0,8"
                                       Click="VpsBridgeEnabledCheck_Click"/>
+
+                            <CheckBox x:Name="BridgeWholeDeviceCheck"
+                                      Style="{StaticResource ToggleSwitchCheckBox}"
+                                      Content="Весь трафик устройства (Telegram, Firefox, все браузеры — без утечек при переключении)"
+                                      Margin="0,0,0,10"
+                                      Click="BridgeWholeDeviceCheck_Click"/>
 
                             <!-- Compact App Routing Strip -->
                             <Border Background="#121724"
@@ -1869,13 +1875,21 @@
                                             </Border>
                                         </StackPanel>
                                     </StackPanel>
-                                    <Button Grid.Column="1"
-                                            Content="Настроить приложения..."
-                                            Style="{StaticResource SecondaryButton}"
-                                            Padding="12,7"
-                                            FontSize="12"
-                                            VerticalAlignment="Center"
-                                            Click="ConfigureBridgeApps_Click"/>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button x:Name="ConfigureTelegramProxyButton"
+                                                Content="Подключить Telegram"
+                                                Style="{StaticResource GhostButton}"
+                                                Padding="10,7"
+                                                FontSize="11.5"
+                                                Margin="0,0,8,0"
+                                                ToolTip="Настроить SOCKS5-прокси 127.0.0.1:10809 в Telegram Desktop в один клик"
+                                                Click="ConfigureTelegramProxy_Click"/>
+                                        <Button Content="Настроить приложения..."
+                                                Style="{StaticResource SecondaryButton}"
+                                                Padding="12,7"
+                                                FontSize="12"
+                                                Click="ConfigureBridgeApps_Click"/>
+                                    </StackPanel>
                                 </Grid>
                             </Border>
 

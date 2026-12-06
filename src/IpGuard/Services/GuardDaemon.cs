@@ -676,6 +676,7 @@ public sealed class GuardDaemon : IDisposable
     {
         string? matchedDomain;
         List<string> expectedIps;
+        bool bridgeCoversRequest = false;
         lock (_stateLock)
         {
             if (!_config.ProtectionEnabled || !_config.SiteGuardEnabled)
@@ -709,7 +710,23 @@ public sealed class GuardDaemon : IDisposable
                     IsBrowserPolicyBlock: true);
             }
 
-            if (!forceFresh)
+            bridgeCoversRequest = _config.VpsBridgeEnabled &&
+                _bridgeManager.IsRunning &&
+                (_config.BridgeWholeDeviceMode ||
+                 (!string.IsNullOrWhiteSpace(clientProcessName) &&
+                  _config.GuardedApps.Any(a =>
+                      a.Enabled &&
+                      _config.IsAppRoutedThroughBridge(a) &&
+                      string.Equals(a.ExeName, clientProcessName, StringComparison.OrdinalIgnoreCase))));
+
+            if (bridgeCoversRequest)
+            {
+                if (!forceFresh && !string.IsNullOrWhiteSpace(_bridgeManager.LastBridgeExitIp))
+                {
+                    return new SiteAccessDecision(true, matchedDomain, _bridgeManager.LastBridgeExitIp, expectedIps, null);
+                }
+            }
+            else if (!forceFresh)
             {
                 if (LastIpCheck is { Success: true } cached &&
                     IsIpAllowedLocked(cached.DetectedIp) &&
@@ -729,6 +746,28 @@ public sealed class GuardDaemon : IDisposable
                         : lastBlocked.ErrorMessage ?? "Нет сети / сработал Kill Switch.";
                     return new SiteAccessDecision(false, matchedDomain, lastBlocked.DetectedIp, expectedIps, cachedReason);
                 }
+            }
+        }
+
+        if (bridgeCoversRequest)
+        {
+            IpCheckResult bridgeSiteCheck = await _bridgeManager.CheckBridgeExternalIpAsync(ct).ConfigureAwait(false);
+            lock (_stateLock)
+            {
+                if (bridgeSiteCheck.Success && !string.IsNullOrWhiteSpace(bridgeSiteCheck.DetectedIp))
+                {
+                    _lastSiteIpVerifiedByDomainUtc[matchedDomain] = _utcNow();
+                    _lastSiteIpBlockedCheckedUtc = DateTime.MinValue;
+                    return new SiteAccessDecision(true, matchedDomain, bridgeSiteCheck.DetectedIp, [.. _config.AllowedIps], null);
+                }
+
+                _lastSiteIpBlockedCheckedUtc = _utcNow();
+                return new SiteAccessDecision(
+                    false,
+                    matchedDomain,
+                    bridgeSiteCheck.DetectedIp,
+                    [.. _config.AllowedIps],
+                    bridgeSiteCheck.ErrorMessage ?? "Мост VPS недоступен — сайт заблокирован во избежание утечки.");
             }
         }
 
@@ -1233,6 +1272,7 @@ public sealed class GuardDaemon : IDisposable
 
         lock (_stateLock)
         {
+            _ = SyncBridgeSystemProxyLocked(forceOff: true);
             bool ownedPac = _config.OwnedAutoConfigUrl;
             string? prevPac = _config.PreviousAutoConfigUrl;
             _siteGuardProxy.ApplyConfiguration(false, [], ref ownedPac, ref prevPac);
@@ -2952,7 +2992,12 @@ public sealed class GuardDaemon : IDisposable
         bool ipAllowedNow = !forceFailClosed &&
                             LastIpCheck is { Success: true } &&
                             IsIpAllowedLocked(LastIpCheck.DetectedIp);
-        if (ipAllowedNow)
+        bool bridgeWholeDeviceAllowed = !forceFailClosed &&
+                                        _config.VpsBridgeEnabled &&
+                                        _config.BridgeWholeDeviceMode &&
+                                        _bridgeManager.IsRunning &&
+                                        !string.IsNullOrWhiteSpace(_bridgeManager.LastBridgeExitIp);
+        if (ipAllowedNow || bridgeWholeDeviceAllowed)
         {
             _hostsSiteBlocker.ClearBlockedDomains();
             return;
@@ -3050,10 +3095,12 @@ public sealed class GuardDaemon : IDisposable
             {
                 _configStore.Save(_config);
             }
+            _ = SyncBridgeSystemProxyLocked();
             SyncSiteGuardLocked();
             return;
         }
 
+        _ = SyncBridgeSystemProxyLocked();
         SyncSiteGuardLocked();
 
         bool prevOwnedDns = _config.OwnedDnsSmhnrPolicy;
@@ -3630,6 +3677,11 @@ public sealed class GuardDaemon : IDisposable
             VpnClients = src.VpnClients.Select(CloneVpnClient).ToList(),
             VpsBridgeEnabled = src.VpsBridgeEnabled,
             BridgeApplyToAllApps = src.BridgeApplyToAllApps,
+            BridgeWholeDeviceMode = src.BridgeWholeDeviceMode,
+            OwnedManualSystemProxy = src.OwnedManualSystemProxy,
+            PreviousManualProxyEnabled = src.PreviousManualProxyEnabled,
+            PreviousManualProxyServer = src.PreviousManualProxyServer,
+            PreviousManualProxyOverride = src.PreviousManualProxyOverride,
             ActiveVpsBridgeProfileId = src.ActiveVpsBridgeProfileId,
             VpsBridgeProfiles = src.VpsBridgeProfiles.Select(CloneVpsBridgeProfile).ToList()
         };
@@ -3639,7 +3691,7 @@ public sealed class GuardDaemon : IDisposable
 
     private void OnBridgeManagerStateChanged()
     {
-        if (_disposed || _bridgeManager.IsRunning)
+        if (_disposed)
         {
             return;
         }
@@ -3648,10 +3700,23 @@ public sealed class GuardDaemon : IDisposable
         {
             try
             {
-                bool changed;
+                bool changed = false;
                 lock (_stateLock)
                 {
-                    changed = EnforceBridgeStopKillSwitchLocked();
+                    if (!_bridgeManager.IsRunning)
+                    {
+                        if (EnforceBridgeStopKillSwitchLocked())
+                        {
+                            changed = true;
+                        }
+                    }
+
+                    if (SyncBridgeSystemProxyLocked())
+                    {
+                        changed = true;
+                    }
+
+                    SyncHostsSiteBlockerLocked();
                 }
 
                 if (changed)
@@ -3661,9 +3726,75 @@ public sealed class GuardDaemon : IDisposable
             }
             catch
             {
-                // Ignore shutdown race in background Kill Switch sweep.
+                // Ignore shutdown race in background bridge sync.
             }
         });
+    }
+
+    private bool SyncBridgeSystemProxyLocked(bool forceOff = false)
+    {
+        bool shouldApplyWholeDevice = !forceOff &&
+                                      !_disposed &&
+                                      _config.VpsBridgeEnabled &&
+                                      _config.BridgeWholeDeviceMode &&
+                                      _bridgeManager.IsRunning &&
+                                      _bridgeManager.ListenPort > 0;
+
+        if (!shouldApplyWholeDevice && !_config.OwnedManualSystemProxy)
+        {
+            return false;
+        }
+
+        if (!shouldApplyWholeDevice)
+        {
+            // Zero-leak order: close active browser sockets and engage hosts sinkhole BEFORE lifting Windows proxy.
+            SyncHostsSiteBlockerLocked(forceFailClosed: true);
+            _siteGuardProxy?.CloseAllActiveTunnels();
+            _siteGuardProxy?.SetFailClosedUpstream(false);
+
+            bool owned = _config.OwnedManualSystemProxy;
+            bool prevEnabled = _config.PreviousManualProxyEnabled;
+            string? prevServer = _config.PreviousManualProxyServer;
+            string? prevOverride = _config.PreviousManualProxyOverride;
+            bool cleaned = SiteGuardProxy.CleanupOwnedSystemProxy(ref owned, ref prevEnabled, ref prevServer, ref prevOverride);
+            if (owned != _config.OwnedManualSystemProxy ||
+                prevEnabled != _config.PreviousManualProxyEnabled ||
+                !string.Equals(prevServer, _config.PreviousManualProxyServer, StringComparison.Ordinal) ||
+                !string.Equals(prevOverride, _config.PreviousManualProxyOverride, StringComparison.Ordinal))
+            {
+                _config.OwnedManualSystemProxy = owned;
+                _config.PreviousManualProxyEnabled = prevEnabled;
+                _config.PreviousManualProxyServer = prevServer;
+                _config.PreviousManualProxyOverride = prevOverride;
+                _configStore.Save(_config);
+                Log(ActivityLevel.Info, "Системный прокси Windows (режим всего ПК) восстановлен.");
+            }
+
+            return cleaned;
+        }
+
+        _siteGuardProxy?.SetFailClosedUpstream(true);
+        string hostPort = $"127.0.0.1:{_bridgeManager.ListenPort}";
+        bool ownedApply = _config.OwnedManualSystemProxy;
+        bool prevApplyEnabled = _config.PreviousManualProxyEnabled;
+        string? prevApplyServer = _config.PreviousManualProxyServer;
+        string? prevApplyOverride = _config.PreviousManualProxyOverride;
+        bool ok = SiteGuardProxy.ApplyOwnedBridgeSystemProxy(true, hostPort, ref ownedApply, ref prevApplyEnabled, ref prevApplyServer, ref prevApplyOverride);
+        if (ownedApply != _config.OwnedManualSystemProxy ||
+            prevApplyEnabled != _config.PreviousManualProxyEnabled ||
+            !string.Equals(prevApplyServer, _config.PreviousManualProxyServer, StringComparison.Ordinal) ||
+            !string.Equals(prevApplyOverride, _config.PreviousManualProxyOverride, StringComparison.Ordinal))
+        {
+            _config.OwnedManualSystemProxy = ownedApply;
+            _config.PreviousManualProxyEnabled = prevApplyEnabled;
+            _config.PreviousManualProxyServer = prevApplyServer;
+            _config.PreviousManualProxyOverride = prevApplyOverride;
+            _configStore.Save(_config);
+            Log(ActivityLevel.Allow, $"Весь трафик устройства направлен через локальный мост {hostPort} (fail-closed).");
+        }
+
+        SyncHostsSiteBlockerLocked();
+        return ok;
     }
 
     private bool EnforceBridgeStopKillSwitchLocked()
@@ -3720,6 +3851,10 @@ public sealed class GuardDaemon : IDisposable
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _pollTimer?.Dispose();
         _bridgeManager.StateChanged -= OnBridgeManagerStateChanged;
+        lock (_stateLock)
+        {
+            _ = SyncBridgeSystemProxyLocked(forceOff: true);
+        }
         _bridgeManager.Dispose();
         _cts.Cancel();
         _cts.Dispose();

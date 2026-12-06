@@ -685,6 +685,16 @@ public partial class InterceptWindow : Window
             new HostsSiteBlocker().ClearBlockedDomains();
             cfg.OwnedAutoConfigUrl = ownedPac;
             cfg.PreviousAutoConfigUrl = prevPac;
+
+            bool ownedManual = cfg.OwnedManualSystemProxy;
+            bool prevManualEnabled = cfg.PreviousManualProxyEnabled;
+            string? prevManualServer = cfg.PreviousManualProxyServer;
+            string? prevManualOverride = cfg.PreviousManualProxyOverride;
+            SiteGuardProxy.CleanupOwnedSystemProxy(ref ownedManual, ref prevManualEnabled, ref prevManualServer, ref prevManualOverride);
+            cfg.OwnedManualSystemProxy = ownedManual;
+            cfg.PreviousManualProxyEnabled = prevManualEnabled;
+            cfg.PreviousManualProxyServer = prevManualServer;
+            cfg.PreviousManualProxyOverride = prevManualOverride;
             _configStore.Save(cfg);
         }
         else if (!resp.Ok)

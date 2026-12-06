@@ -41,6 +41,19 @@ public static class CleanupGuardian
                     changed = true;
                 }
 
+                bool ownedManual = cfg.OwnedManualSystemProxy;
+                bool prevManualEnabled = cfg.PreviousManualProxyEnabled;
+                string? prevManualServer = cfg.PreviousManualProxyServer;
+                string? prevManualOverride = cfg.PreviousManualProxyOverride;
+                if (SiteGuardProxy.CleanupOwnedSystemProxy(ref ownedManual, ref prevManualEnabled, ref prevManualServer, ref prevManualOverride, proxyBackend))
+                {
+                    cfg.OwnedManualSystemProxy = ownedManual;
+                    cfg.PreviousManualProxyEnabled = prevManualEnabled;
+                    cfg.PreviousManualProxyServer = prevManualServer;
+                    cfg.PreviousManualProxyOverride = prevManualOverride;
+                    changed = true;
+                }
+
                 if (!string.IsNullOrWhiteSpace(cfg.OriginalWindowsTimezoneId) ||
                     !string.IsNullOrWhiteSpace(cfg.OriginalWindowsGeoId))
                 {
@@ -72,6 +85,12 @@ public static class CleanupGuardian
             bool ownedPac = false;
             string? prevPac = null;
             SiteGuardProxy.CleanupOwnedSystemPac(ref ownedPac, ref prevPac, proxyBackend);
+
+            bool ownedManual = false;
+            bool prevManualEnabled = false;
+            string? prevManualServer = null;
+            string? prevManualOverride = null;
+            SiteGuardProxy.CleanupOwnedSystemProxy(ref ownedManual, ref prevManualEnabled, ref prevManualServer, ref prevManualOverride, proxyBackend);
         }
         catch
         {

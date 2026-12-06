@@ -271,6 +271,16 @@ public partial class App : System.Windows.Application
         cfg.OwnedAutoConfigUrl = ownedPac;
         cfg.PreviousAutoConfigUrl = prevPac;
 
+        bool ownedManual = cfg.OwnedManualSystemProxy;
+        bool prevManualEnabled = cfg.PreviousManualProxyEnabled;
+        string? prevManualServer = cfg.PreviousManualProxyServer;
+        string? prevManualOverride = cfg.PreviousManualProxyOverride;
+        SiteGuardProxy.CleanupOwnedSystemProxy(ref ownedManual, ref prevManualEnabled, ref prevManualServer, ref prevManualOverride);
+        cfg.OwnedManualSystemProxy = ownedManual;
+        cfg.PreviousManualProxyEnabled = prevManualEnabled;
+        cfg.PreviousManualProxyServer = prevManualServer;
+        cfg.PreviousManualProxyOverride = prevManualOverride;
+
         cfg.ProtectionEnabled = false;
         _configStore.Save(cfg);
         System.Windows.MessageBox.Show("Все блокировки IpGuard (перехват запуска, файрвол, прокси сайтов, DNS/гео-защита и изоляция) сняты, защита выключена.", "IpGuard", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -284,6 +294,7 @@ public partial class App : System.Windows.Application
             !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("IPGUARD_TAB2_SCREENSHOT_PATH")) ||
             !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("IPGUARD_TAB3_SCREENSHOT_PATH")) ||
             !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("IPGUARD_TAB4_SCREENSHOT_PATH")) ||
+            !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("IPGUARD_TAB4_BRIDGE_SCREENSHOT_PATH")) ||
             !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("IPGUARD_ADD_DIALOG_SCREENSHOT_PATH"));
 
         _daemonStartedUtc = DateTime.UtcNow;

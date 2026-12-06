@@ -46,6 +46,11 @@ public sealed class GuardConfig
     public List<VpnClientApp> VpnClients { get; set; } = [];
     public bool VpsBridgeEnabled { get; set; }
     public bool BridgeApplyToAllApps { get; set; } = true;
+    public bool BridgeWholeDeviceMode { get; set; }
+    public bool OwnedManualSystemProxy { get; set; }
+    public bool PreviousManualProxyEnabled { get; set; }
+    public string? PreviousManualProxyServer { get; set; }
+    public string? PreviousManualProxyOverride { get; set; }
     public string? ActiveVpsBridgeProfileId { get; set; }
     public List<VpsBridgeProfile> VpsBridgeProfiles { get; set; } = [];
 

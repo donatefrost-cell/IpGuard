@@ -17,6 +17,9 @@ namespace IpGuard.Services;
 /// </summary>
 public sealed class LocalVpsBridgeManager : IDisposable
 {
+    public const int PreferredHttpPort = 10808;
+    public const int PreferredSocksPort = 10809;
+
     private readonly object _sync = new();
     private bool _isRunning;
     private CancellationTokenSource? _runCts;
@@ -41,7 +44,9 @@ public sealed class LocalVpsBridgeManager : IDisposable
         }
     }
     public int ListenPort { get; private set; }
+    public int SocksListenPort { get; private set; }
     public string? LocalHttpProxyUrl => IsRunning && ListenPort > 0 ? $"http://127.0.0.1:{ListenPort}" : null;
+    public string? LocalSocksProxyUrl => IsRunning && SocksListenPort > 0 ? $"socks5://127.0.0.1:{SocksListenPort}" : null;
     public string? ActiveProfileId { get; private set; }
     public string? ActiveProfileName { get; private set; }
     public string? LastBridgeExitIp { get; private set; }
@@ -65,8 +70,8 @@ public sealed class LocalVpsBridgeManager : IDisposable
         string runDir = Path.Combine(GetBridgeRunRoot(), Guid.NewGuid().ToString("N"));
         EnsureRestrictedBridgeRunDirectory(runDir);
 
-        int httpPort = AllocateFreeLoopbackPort();
-        int socksPort = AllocateFreeLoopbackPort(exclude: httpPort);
+        int httpPort = AllocateFreeLoopbackPort(PreferredHttpPort);
+        int socksPort = AllocateFreeLoopbackPort(PreferredSocksPort, exclude: httpPort);
 
         CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         bool started = false;
@@ -108,6 +113,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
                         _runCts = cts;
                         _tempRunDir = runDir;
                         ListenPort = httpPort;
+                        SocksListenPort = socksPort;
                         ActiveProfileId = profile.Id;
                         ActiveProfileName = profile.Name;
                         _isRunning = true;
@@ -147,6 +153,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
                         _runCts = cts;
                         _tempRunDir = runDir;
                         ListenPort = httpPort;
+                        SocksListenPort = httpPort;
                         ActiveProfileId = profile.Id;
                         ActiveProfileName = profile.Name;
                         _isRunning = true;
@@ -197,7 +204,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
                     }
 
                     Uri localSocks = new($"socks5://127.0.0.1:{socksPort}");
-                    StartLoopbackAdapterLocked(localSocks, httpPort, runDir, profile.Id, profile.Name, proc, cts);
+                    StartLoopbackAdapterLocked(localSocks, httpPort, runDir, profile.Id, profile.Name, proc, cts, socksPort);
                     AttachExitWatcher(proc);
                     started = true;
                     break;
@@ -317,6 +324,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
 
             _isRunning = false;
             ListenPort = 0;
+            SocksListenPort = 0;
             ActiveProfileId = null;
             ActiveProfileName = null;
             LastBridgeExitIp = null;
@@ -340,7 +348,8 @@ public sealed class LocalVpsBridgeManager : IDisposable
         string profileId,
         string profileName,
         Process? proc,
-        CancellationTokenSource cts)
+        CancellationTokenSource cts,
+        int socksPort = 0)
     {
         TcpListener listener = new(IPAddress.Loopback, httpPort);
         listener.Start();
@@ -352,6 +361,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
             _runCts = cts;
             _tempRunDir = tempDir;
             ListenPort = httpPort;
+            SocksListenPort = socksPort;
             ActiveProfileId = profileId;
             ActiveProfileName = profileName;
             _isRunning = true;
@@ -852,6 +862,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
 
             _isRunning = false;
             ListenPort = 0;
+            SocksListenPort = 0;
             ActiveProfileId = null;
             ActiveProfileName = null;
             LastBridgeExitIp = null;
@@ -985,8 +996,23 @@ public sealed class LocalVpsBridgeManager : IDisposable
         return false;
     }
 
-    private static int AllocateFreeLoopbackPort(int exclude = 0)
+    private static int AllocateFreeLoopbackPort(int preferredPort = 0, int exclude = 0)
     {
+        if (preferredPort > 0 && preferredPort != exclude)
+        {
+            try
+            {
+                using TcpListener fixedProbe = new(IPAddress.Loopback, preferredPort);
+                fixedProbe.Start();
+                fixedProbe.Stop();
+                return preferredPort;
+            }
+            catch
+            {
+                // Fall back to ephemeral port allocation if preferred port is busy.
+            }
+        }
+
         for (int attempt = 0; attempt < 5; attempt++)
         {
             using TcpListener probe = new(IPAddress.Loopback, 0);
