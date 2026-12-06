@@ -61,6 +61,8 @@ public sealed class WindowsSystemProxyBackend : ISystemProxyBackend
     private const int InternetOptionSettingsChanged = 39;
     private const int InternetOptionPerConnectionOption = 75;
     private const int InternetPerConnFlagsUi = 10;
+    private const int InternetPerConnProxyServer = 2;
+    private const int InternetPerConnProxyBypass = 3;
     private const int InternetPerConnAutoconfigUrl = 4;
     private const uint ProxyTypeDirect = 1;
     private const uint ProxyTypeProxy = 2;
@@ -85,7 +87,7 @@ public sealed class WindowsSystemProxyBackend : ISystemProxyBackend
     {
         try
         {
-            (bool manualEnabled, _) = GetManualProxySettings();
+            (bool manualEnabled, string? manualServer, string? manualOverride) = GetFullManualProxySettings();
             string? cleanUrl = string.IsNullOrWhiteSpace(url) ? null : url.Trim();
 
             using RegistryKey? key = Registry.CurrentUser.OpenSubKey(InternetSettingsPath, writable: true)
@@ -110,7 +112,7 @@ public sealed class WindowsSystemProxyBackend : ISystemProxyBackend
             uint flags = ProxyTypeDirect
                 | (manualEnabled ? ProxyTypeProxy : 0u)
                 | (cleanUrl is not null ? ProxyTypeAutoProxyUrl : 0u);
-            ApplyPerConnectionAutoConfig(flags, cleanUrl ?? string.Empty);
+            ApplyPerConnectionOptions(flags, manualServer, manualOverride, cleanUrl);
 
             _ = InternetSetOptionW(nint.Zero, InternetOptionSettingsChanged, nint.Zero, 0);
             _ = InternetSetOptionW(nint.Zero, InternetOptionRefresh, nint.Zero, 0);
@@ -123,13 +125,15 @@ public sealed class WindowsSystemProxyBackend : ISystemProxyBackend
         }
     }
 
-    private static void ApplyPerConnectionAutoConfig(uint flags, string autoConfigUrl)
+    private static void ApplyPerConnectionOptions(uint flags, string? proxyServer, string? proxyBypass, string? autoConfigUrl)
     {
         int optSize = Marshal.SizeOf<INTERNET_PER_CONN_OPTIONW>();
         int listSize = Marshal.SizeOf<INTERNET_PER_CONN_OPTION_LISTW>();
-        nint optionsPtr = Marshal.AllocCoTaskMem(optSize * 2);
+        nint optionsPtr = Marshal.AllocCoTaskMem(optSize * 4);
         nint listPtr = Marshal.AllocCoTaskMem(listSize);
-        nint urlPtr = Marshal.StringToCoTaskMemUni(autoConfigUrl);
+        nint serverPtr = Marshal.StringToCoTaskMemUni(proxyServer ?? string.Empty);
+        nint bypassPtr = Marshal.StringToCoTaskMemUni(proxyBypass ?? string.Empty);
+        nint urlPtr = Marshal.StringToCoTaskMemUni(autoConfigUrl ?? string.Empty);
 
         try
         {
@@ -138,6 +142,16 @@ public sealed class WindowsSystemProxyBackend : ISystemProxyBackend
                 dwOption = InternetPerConnFlagsUi,
                 Value = new INTERNET_PER_CONN_OPTION_VALUE { dwValue = flags }
             };
+            INTERNET_PER_CONN_OPTIONW optServer = new()
+            {
+                dwOption = InternetPerConnProxyServer,
+                Value = new INTERNET_PER_CONN_OPTION_VALUE { pszValue = serverPtr }
+            };
+            INTERNET_PER_CONN_OPTIONW optBypass = new()
+            {
+                dwOption = InternetPerConnProxyBypass,
+                Value = new INTERNET_PER_CONN_OPTION_VALUE { pszValue = bypassPtr }
+            };
             INTERNET_PER_CONN_OPTIONW optUrl = new()
             {
                 dwOption = InternetPerConnAutoconfigUrl,
@@ -145,13 +159,15 @@ public sealed class WindowsSystemProxyBackend : ISystemProxyBackend
             };
 
             Marshal.StructureToPtr(optFlags, optionsPtr, false);
-            Marshal.StructureToPtr(optUrl, optionsPtr + optSize, false);
+            Marshal.StructureToPtr(optServer, optionsPtr + optSize, false);
+            Marshal.StructureToPtr(optBypass, optionsPtr + (optSize * 2), false);
+            Marshal.StructureToPtr(optUrl, optionsPtr + (optSize * 3), false);
 
             INTERNET_PER_CONN_OPTION_LISTW list = new()
             {
                 dwSize = (uint)listSize,
                 pszConnection = nint.Zero,
-                dwOptionCount = 2,
+                dwOptionCount = 4,
                 dwOptionError = 0,
                 pOptions = optionsPtr
             };
@@ -161,6 +177,8 @@ public sealed class WindowsSystemProxyBackend : ISystemProxyBackend
         }
         finally
         {
+            Marshal.FreeCoTaskMem(serverPtr);
+            Marshal.FreeCoTaskMem(bypassPtr);
             Marshal.FreeCoTaskMem(urlPtr);
             Marshal.FreeCoTaskMem(optionsPtr);
             Marshal.FreeCoTaskMem(listPtr);
@@ -227,7 +245,7 @@ public sealed class WindowsSystemProxyBackend : ISystemProxyBackend
             uint flags = ProxyTypeDirect
                 | (finalEnabled ? ProxyTypeProxy : 0u)
                 | (cleanAutoUrl is not null ? ProxyTypeAutoProxyUrl : 0u);
-            ApplyPerConnectionAutoConfig(flags, cleanAutoUrl ?? string.Empty);
+            ApplyPerConnectionOptions(flags, cleanServer, cleanOverride, cleanAutoUrl);
 
             _ = InternetSetOptionW(nint.Zero, InternetOptionSettingsChanged, nint.Zero, 0);
             _ = InternetSetOptionW(nint.Zero, InternetOptionRefresh, nint.Zero, 0);
@@ -289,7 +307,36 @@ public sealed partial class SiteGuardProxy : IDisposable
     private static readonly TimeSpan IoTimeout = TimeSpan.FromSeconds(10);
     private volatile bool _failClosedUpstream;
 
-    public void SetFailClosedUpstream(bool failClosed) => _failClosedUpstream = failClosed;
+    public void SetFailClosedUpstream(bool failClosed)
+    {
+        int? bumpedVer = null;
+        int port;
+        lock (_configLock)
+        {
+            if (_failClosedUpstream == failClosed)
+            {
+                return;
+            }
+
+            _failClosedUpstream = failClosed;
+            if (IsRunning && ListenPort > 0)
+            {
+                _pacVersion++;
+                bumpedVer = _pacVersion;
+            }
+
+            port = ListenPort;
+        }
+
+        if (bumpedVer.HasValue && port > 0)
+        {
+            string? current = _backend.GetAutoConfigUrl();
+            if (IsOwnedPacUrl(current))
+            {
+                _ = _backend.SetAutoConfigUrl($"http://127.0.0.1:{port}/proxy.pac?v={bumpedVer.Value}");
+            }
+        }
+    }
 
     public static readonly IReadOnlyList<SiteDomainPack> BuiltInPacks =
     [
@@ -1138,7 +1185,8 @@ public sealed partial class SiteGuardProxy : IDisposable
             "HTTP/1.1 200 OK\r\n" +
             "Content-Type: application/x-ns-proxy-autoconfig\r\n" +
             $"Content-Length: {bodyBytes.Length}\r\n" +
-            "Cache-Control: private, max-age=300\r\n" +
+            "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
+            "Pragma: no-cache\r\n" +
             "Connection: close\r\n\r\n";
 
         await clientStream.WriteAsync(Encoding.ASCII.GetBytes(header), ct).ConfigureAwait(false);

@@ -13,8 +13,21 @@ public static class CleanupGuardian
         ConfigStore? configStore = null,
         IHostsFileBackend? hostsBackend = null,
         ISystemProxyBackend? proxyBackend = null,
-        ISystemGeoBackend? geoBackend = null)
+        ISystemGeoBackend? geoBackend = null,
+        bool terminateOrphanEngines = false)
     {
+        if (terminateOrphanEngines)
+        {
+            try
+            {
+                TerminateOrphanBridgeEngines();
+            }
+            catch
+            {
+                // Best-effort bridge/TUN cleanup.
+            }
+        }
+
         try
         {
             new HostsSiteBlocker(hostsBackend).ClearBlockedDomains();
@@ -145,7 +158,7 @@ public static class CleanupGuardian
             {
                 if (!cleanExitEvent.WaitOne(0))
                 {
-                    CleanupNetworkLocks();
+                    CleanupNetworkLocks(terminateOrphanEngines: true);
                 }
 
                 return 0;
@@ -157,7 +170,7 @@ public static class CleanupGuardian
                 {
                     if (!cleanExitEvent.WaitOne(0))
                     {
-                        CleanupNetworkLocks();
+                        CleanupNetworkLocks(terminateOrphanEngines: true);
                     }
 
                     return 0;
@@ -168,7 +181,7 @@ public static class CleanupGuardian
                 int signaled = WaitHandle.WaitAny([cleanExitEvent, parentWaitHandle]);
                 if (signaled == 1 && !cleanExitEvent.WaitOne(0))
                 {
-                    CleanupNetworkLocks();
+                    CleanupNetworkLocks(terminateOrphanEngines: true);
                 }
             }
         }
@@ -178,6 +191,49 @@ public static class CleanupGuardian
         }
 
         return 0;
+    }
+
+    internal static void TerminateOrphanBridgeEngines()
+    {
+        string progDataEngines = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "IpGuard", "Engines");
+        string localAppEngines = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IpGuard", "Engines");
+
+        foreach (string procName in new[] { "sing-box", "awg-wireproxy" })
+        {
+            Process[] procs;
+            try
+            {
+                procs = Process.GetProcessesByName(procName);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (Process p in procs)
+            {
+                try
+                {
+                    string? exePath = p.MainModule?.FileName;
+                    if (!string.IsNullOrWhiteSpace(exePath) &&
+                        (exePath.StartsWith(progDataEngines + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                         exePath.StartsWith(localAppEngines + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        p.Kill(entireProcessTree: true);
+                    }
+                }
+                catch
+                {
+                    // Ignore protected or already-exited engine processes.
+                }
+                finally
+                {
+                    p.Dispose();
+                }
+            }
+        }
     }
 
     private static void TrimCurrentProcessWorkingSet()

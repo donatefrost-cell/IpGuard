@@ -154,12 +154,21 @@ public sealed class SiteGuardProxyTests
             string? previous = null;
             proxy.ApplyConfiguration(true, ["claude.ai"], ref owned, ref previous);
 
-            // 1. PAC file served over HTTP
+            // 1. PAC file served over HTTP with no-store cache header & version bump on SetFailClosedUpstream
             using (HttpClient http = new())
             {
-                string pac = await http.GetStringAsync($"http://127.0.0.1:{proxy.ListenPort}/proxy.pac");
+                HttpResponseMessage pacResp = await http.GetAsync($"http://127.0.0.1:{proxy.ListenPort}/proxy.pac");
+                string cacheControl = string.Join(", ", pacResp.Headers.CacheControl?.ToString() ?? string.Empty);
+                Assert.Contains("no-store", cacheControl, StringComparison.OrdinalIgnoreCase);
+
+                string pac = await pacResp.Content.ReadAsStringAsync();
                 Assert.Contains("claude.ai", pac);
                 Assert.Contains($"PROXY 127.0.0.1:{proxy.ListenPort}", pac);
+
+                string? beforePacUrl = backend.AutoConfigUrl;
+                proxy.SetFailClosedUpstream(true);
+                Assert.NotEqual(beforePacUrl, backend.AutoConfigUrl);
+                Assert.Contains("?v=", backend.AutoConfigUrl, StringComparison.Ordinal);
             }
 
             // 2. Non-guarded host -> rejected 403 immediately (never an open proxy)

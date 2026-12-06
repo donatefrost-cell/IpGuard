@@ -24,6 +24,11 @@ public static class BridgeEngineDownloader
         $"https://github.com/SagerNet/sing-box/releases/download/v{SingBoxVersion}/sing-box-{SingBoxVersion}-windows-amd64.zip";
     public const string SingBoxExpectedSha256 = "2d92eebbfe43cba7830eabac506309a97bf7ba6b2e8ba54543dc49baf3fb84f6";
 
+    public const string WintunVersion = "0.14.1";
+    public const string WintunZipUrl =
+        $"https://www.wintun.net/builds/wintun-{WintunVersion}.zip";
+    public const string WintunExpectedSha256 = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51";
+
     private static readonly HttpClient Client = new()
     {
         Timeout = TimeSpan.FromMinutes(3)
@@ -99,6 +104,9 @@ public static class BridgeEngineDownloader
     public static string GetSingBoxPath() =>
         Path.Combine(GetEnginesDirectory(), "sing-box.exe");
 
+    public static string GetWintunDllPath() =>
+        Path.Combine(GetEnginesDirectory(), "wintun.dll");
+
     public static async Task<(bool Ok, string? ExePath, string Message)> EnsureAwgWireproxyAsync(CancellationToken ct = default)
     {
         string existing = GetAwgWireproxyPath();
@@ -132,6 +140,24 @@ public static class BridgeEngineDownloader
             $"sing-box-{SingBoxVersion}-windows-amd64.zip",
             candidateNames: ["sing-box.exe"],
             targetFileName: "sing-box.exe",
+            ct).ConfigureAwait(false);
+    }
+
+    public static async Task<(bool Ok, string? DllPath, string Message)> EnsureWintunAsync(CancellationToken ct = default)
+    {
+        string existing = GetWintunDllPath();
+        if (File.Exists(existing))
+        {
+            return (true, existing, "wintun.dll готов.");
+        }
+
+        return await DownloadAndExtractExeAsync(
+            WintunZipUrl,
+            checksumsUrl: null,
+            WintunExpectedSha256,
+            $"wintun-{WintunVersion}.zip",
+            candidateNames: ["amd64/wintun.dll"],
+            targetFileName: "wintun.dll",
             ct).ConfigureAwait(false);
     }
 
@@ -202,8 +228,21 @@ public static class BridgeEngineDownloader
             {
                 foreach (ZipArchiveEntry entry in zip.Entries)
                 {
-                    string entryFile = Path.GetFileName(entry.FullName);
-                    if (candidateNames.Any(n => string.Equals(n, entryFile, StringComparison.OrdinalIgnoreCase)))
+                    string normalizedPath = entry.FullName.Replace('\\', '/');
+                    string entryFile = Path.GetFileName(normalizedPath);
+                    bool matched = candidateNames.Any(candidate =>
+                    {
+                        string normalizedCandidate = candidate.Replace('\\', '/');
+                        if (normalizedCandidate.Contains('/', StringComparison.Ordinal))
+                        {
+                            return normalizedPath.EndsWith("/" + normalizedCandidate, StringComparison.OrdinalIgnoreCase) ||
+                                   string.Equals(normalizedPath, normalizedCandidate, StringComparison.OrdinalIgnoreCase);
+                        }
+
+                        return string.Equals(normalizedCandidate, entryFile, StringComparison.OrdinalIgnoreCase);
+                    });
+
+                    if (matched)
                     {
                         entry.ExtractToFile(tempDestExe, overwrite: true);
                         File.Move(tempDestExe, destExe, overwrite: true);

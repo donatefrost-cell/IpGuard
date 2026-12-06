@@ -525,5 +525,257 @@ public sealed class VpsBridgeTests
         Assert.False(cfg.BridgeWholeDeviceMode);
         Assert.Equal(10808, LocalVpsBridgeManager.PreferredHttpPort);
         Assert.Equal(10809, LocalVpsBridgeManager.PreferredSocksPort);
+        Assert.Equal(64, BridgeEngineDownloader.WintunExpectedSha256.Length);
+        Assert.EndsWith("wintun.dll", BridgeEngineDownloader.GetWintunDllPath(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void VpsConfigParser_BuildAwgWireproxyConfig_OmitsHttpSectionWhenHttpPortZero()
+    {
+        string socksOnly = VpsConfigParser.BuildAwgWireproxyConfig(@"C:\temp\wg.conf", 0, 18089);
+        Assert.DoesNotContain("[http]", socksOnly, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("[Socks5]", socksOnly, StringComparison.Ordinal);
+        Assert.Contains("BindAddress = 127.0.0.1:18089", socksOnly, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void VpsConfigParser_BuildSingBoxWholeDeviceTunConfigJson_ConfiguresTunDnsAndQuicReject()
+    {
+        string socksOutbound = JsonSerializer.Serialize(new
+        {
+            type = "socks",
+            server = "127.0.0.1",
+            server_port = 10809,
+            version = "5"
+        });
+
+        string tcpOnlyJson = VpsConfigParser.BuildSingBoxWholeDeviceTunConfigJson(
+            socksOutbound,
+            mixedListenPort: null,
+            bypassEndpointHost: "203.0.113.10",
+            upstreamTcpOnly: true);
+
+        using JsonDocument doc = JsonDocument.Parse(tcpOnlyJson);
+        JsonElement root = doc.RootElement;
+        JsonElement tun = root.GetProperty("inbounds")[0];
+        Assert.Equal("tun", tun.GetProperty("type").GetString());
+        Assert.Equal("IpGuardTun", tun.GetProperty("interface_name").GetString());
+        Assert.Equal("198.18.0.1/30", tun.GetProperty("address")[0].GetString());
+        Assert.True(tun.GetProperty("auto_route").GetBoolean());
+        Assert.True(tun.GetProperty("strict_route").GetBoolean());
+
+        Assert.Contains("\"detour\": \"proxy\"", tcpOnlyJson, StringComparison.Ordinal);
+        Assert.Contains("\"hijack-dns\"", tcpOnlyJson, StringComparison.Ordinal);
+        Assert.Contains("\"203.0.113.10/32\"", tcpOnlyJson, StringComparison.Ordinal);
+        Assert.Contains("\"awg-wireproxy.exe\"", tcpOnlyJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("IpGuard.exe", tcpOnlyJson, StringComparison.Ordinal);
+        Assert.Contains("\"action\": \"reject\"", tcpOnlyJson, StringComparison.Ordinal);
+
+        string udpCapableJson = VpsConfigParser.BuildSingBoxWholeDeviceTunConfigJson(
+            socksOutbound,
+            mixedListenPort: 10808,
+            bypassEndpointHost: null,
+            upstreamTcpOnly: false);
+        Assert.DoesNotContain("\"action\": \"reject\"", udpCapableJson, StringComparison.Ordinal);
+        Assert.Contains("\"listen_port\": 10808", udpCapableJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task LocalVpsBridgeManager_LoopbackAdapter_HandlesHttpPostAndIpv4AtypOverSocks5()
+    {
+        using TcpListener mockSocks = new(IPAddress.Loopback, 0);
+        mockSocks.Start();
+        int socksPort = ((IPEndPoint)mockSocks.LocalEndpoint).Port;
+
+        byte[]? capturedSocksConnect = null;
+        string? capturedOriginRequest = null;
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(5));
+
+        Task socksTask = Task.Run(async () =>
+        {
+            using TcpClient client = await mockSocks.AcceptTcpClientAsync(cts.Token);
+            using NetworkStream stream = client.GetStream();
+
+            byte[] greeting = new byte[3];
+            await stream.ReadExactlyAsync(greeting, cts.Token);
+            await stream.WriteAsync(new byte[] { 0x05, 0x00 }, cts.Token);
+
+            byte[] reqHead = new byte[10];
+            await stream.ReadExactlyAsync(reqHead, cts.Token);
+            capturedSocksConnect = reqHead;
+
+            await stream.WriteAsync(new byte[] { 0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80 }, cts.Token);
+
+            StringBuilder reqSb = new();
+            byte[] reqBuf = new byte[2048];
+            while (!reqSb.ToString().EndsWith("PING", StringComparison.Ordinal))
+            {
+                int n = await stream.ReadAsync(reqBuf, cts.Token);
+                if (n <= 0) break;
+                reqSb.Append(Encoding.ASCII.GetString(reqBuf, 0, n));
+            }
+            capturedOriginRequest = reqSb.ToString();
+
+            byte[] httpOk = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPONG");
+            await stream.WriteAsync(httpOk, cts.Token);
+            await stream.FlushAsync(cts.Token);
+            client.Client.Shutdown(SocketShutdown.Send);
+            while (await stream.ReadAsync(reqBuf, cts.Token) > 0) { }
+        }, cts.Token);
+
+        using LocalVpsBridgeManager bridge = new();
+        int httpPort = await bridge.StartLoopbackForwarderForTestAsync(
+            new Uri($"socks5://127.0.0.1:{socksPort}"),
+            cts.Token);
+
+        using TcpClient caller = new();
+        await caller.ConnectAsync(IPAddress.Loopback, httpPort, cts.Token);
+        using NetworkStream callerStream = caller.GetStream();
+
+        string postReq =
+            "POST http://149.154.167.51/api HTTP/1.1\r\n" +
+            "Host: 149.154.167.51\r\n" +
+            "Proxy-Connection: keep-alive\r\n" +
+            "Content-Length: 4\r\n\r\n" +
+            "PING";
+        await callerStream.WriteAsync(Encoding.ASCII.GetBytes(postReq), cts.Token);
+        await callerStream.FlushAsync(cts.Token);
+        caller.Client.Shutdown(SocketShutdown.Send);
+
+        byte[] respBuf = new byte[512];
+        int total = 0;
+        while (total < respBuf.Length)
+        {
+            int read = await callerStream.ReadAsync(respBuf.AsMemory(total), cts.Token);
+            if (read <= 0) break;
+            total += read;
+        }
+
+        await socksTask;
+        string respText = Encoding.ASCII.GetString(respBuf, 0, total);
+        Assert.Contains("PONG", respText, StringComparison.Ordinal);
+        Assert.NotNull(capturedSocksConnect);
+        Assert.Equal(0x01, capturedSocksConnect![3]); // ATYP = IPv4
+        Assert.Equal([149, 154, 167, 51], capturedSocksConnect[4..8]);
+        Assert.NotNull(capturedOriginRequest);
+        Assert.StartsWith("POST /api HTTP/1.1\r\n", capturedOriginRequest!, StringComparison.Ordinal);
+        Assert.Contains("Connection: close", capturedOriginRequest!, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith("PING", capturedOriginRequest!, StringComparison.Ordinal);
+    }
+
+    private sealed class MockProcessInspector : IProcessInspector
+    {
+        public HashSet<string> Running { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public bool IsProcessRunning(string exeName) => Running.Contains(exeName);
+        public int TerminateProcesses(string exeName) => Running.Remove(exeName) ? 1 : 0;
+    }
+
+    private sealed class MockWindowInspector : IWindowInspector
+    {
+        public HashSet<string> TaskbarVisible { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public bool HasTaskbarWindow(string exeName) => TaskbarVisible.Contains(exeName);
+        public bool HasVisibleWindow(string exeName) => TaskbarVisible.Contains(exeName);
+        public IReadOnlyList<nint> GetVisibleWindows(string exeName) => [];
+        public void HideWindow(nint hwnd) { }
+        public void MinimizeWindow(nint hwnd) { }
+        public void RestoreAndFocusWindow(nint hwnd) { }
+    }
+
+    private sealed class MockFirewallManager : IFirewallManager
+    {
+        public HashSet<string> BlockedApps { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> BridgeOnlyApps { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public void BlockApp(GuardedApp app) => BlockedApps.Add(app.Id);
+        public void UnblockApp(string appId) => BlockedApps.Remove(appId);
+        public void ApplyIsolationRules(GuardedApp app, bool blockIpv6 = true) { }
+        public void RemoveIsolationRules(string appId) { }
+        public void ApplyBridgeOnlyRules(GuardedApp app) => BridgeOnlyApps.Add(app.Id);
+        public void RemoveBridgeOnlyRules(string appId) => BridgeOnlyApps.Remove(appId);
+        public void UnblockAllOwned() { BlockedApps.Clear(); BridgeOnlyApps.Clear(); }
+        public bool IsBlocked(string appId) => BlockedApps.Contains(appId);
+    }
+
+    private sealed class StaticIpChecker : IIpChecker
+    {
+        public Task<IpCheckResult> CheckAsync(CancellationToken ct = default) =>
+            Task.FromResult(IpCheckResult.Ok("192.0.2.50", "mock", 5));
+    }
+
+    private sealed class NullIfeoRegistry : IIfeoRegistry
+    {
+        public string? GetDebugger(string exeName) => null;
+        public void SetDebugger(string exeName, string debuggerCommand) { }
+        public void DeleteDebugger(string exeName) { }
+    }
+
+    [Fact]
+    public async Task GuardDaemon_RunningBridgeAppWithTaskbar_IsUnblockedAndBridgeIsolated()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "IpGuardBridgeTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using TcpListener mockUpstream = new(IPAddress.Loopback, 0);
+            mockUpstream.Start();
+            int upstreamPort = ((IPEndPoint)mockUpstream.LocalEndpoint).Port;
+
+            using LocalVpsBridgeManager bridge = new();
+            await bridge.StartLoopbackForwarderForTestAsync(new Uri($"http://127.0.0.1:{upstreamPort}"));
+
+            GuardedApp tg = new()
+            {
+                Id = "tg-1",
+                DisplayName = "Telegram Desktop",
+                ExeName = "Telegram.exe",
+                ExecutablePath = @"C:\Telegram\Telegram.exe",
+                Enabled = true
+            };
+
+            ConfigStore store = new(Path.Combine(tempDir, "config.json"));
+            store.Save(new GuardConfig
+            {
+                ProtectionEnabled = true,
+                VpsBridgeEnabled = true,
+                BridgeApplyToAllApps = true,
+                BlockBackgroundTraffic = true,
+                GuardedApps = [tg],
+                AllowedIps = ["203.0.113.1"]
+            });
+
+            MockProcessInspector proc = new();
+            proc.Running.Add("Telegram.exe");
+            MockWindowInspector win = new();
+            win.TaskbarVisible.Add("Telegram.exe");
+            MockFirewallManager fw = new();
+            fw.BlockedApps.Add("tg-1");
+
+            using GuardDaemon daemon = new(
+                store,
+                new StaticIpChecker(),
+                new IfeoManager(new NullIfeoRegistry()),
+                proc,
+                ipGuardExePath: @"C:\IpGuard\IpGuard.exe",
+                firewallManager: fw,
+                windowInspector: win,
+                bridgeManager: bridge);
+
+            await daemon.StartAsync();
+
+            Assert.False(fw.IsBlocked("tg-1"));
+            Assert.Contains("tg-1", fw.BridgeOnlyApps);
+
+            // Network transition while selective bridge isolates Telegram must keep Telegram unblocked.
+            daemon.LockAllForNetworkTransition();
+            Assert.False(fw.IsBlocked("tg-1"));
+
+            // Stopping bridge safely MUST engage fail-closed block / kill-switch.
+            await daemon.StopBridgeSafelyAsync();
+            Assert.False(bridge.IsRunning);
+            Assert.True(fw.IsBlocked("tg-1"));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
     }
 }

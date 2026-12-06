@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Collections.Specialized;
 using System.IO.Compression;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -178,10 +179,18 @@ public static class VpsConfigParser
         return false;
     }
 
-    public static string BuildAwgWireproxyConfig(string wgConfFilePath, int httpPort, int socksPort) =>
-        $"WGConfig = {wgConfFilePath}\r\n\r\n" +
-        $"[http]\r\nBindAddress = 127.0.0.1:{httpPort}\r\n\r\n" +
-        $"[Socks5]\r\nBindAddress = 127.0.0.1:{socksPort}\r\n";
+    public static string BuildAwgWireproxyConfig(string wgConfFilePath, int httpPort, int socksPort)
+    {
+        StringBuilder sb = new();
+        sb.Append("WGConfig = ").Append(wgConfFilePath).Append("\r\n\r\n");
+        if (httpPort > 0)
+        {
+            sb.Append("[http]\r\nBindAddress = 127.0.0.1:").Append(httpPort).Append("\r\n\r\n");
+        }
+
+        sb.Append("[Socks5]\r\nBindAddress = 127.0.0.1:").Append(socksPort).Append("\r\n");
+        return sb.ToString();
+    }
 
     public static string BuildSingBoxRuntimeConfigJson(string outboundJson, int listenPort)
     {
@@ -229,6 +238,130 @@ public static class VpsConfigParser
             },
             ["route"] = new JsonObject
             {
+                ["final"] = "proxy"
+            }
+        };
+
+        return root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    public static string BuildSingBoxWholeDeviceTunConfigJson(
+        string upstreamOutboundJson,
+        int? mixedListenPort,
+        string? bypassEndpointHost,
+        bool upstreamTcpOnly)
+    {
+        JsonNode outboundNode = JsonNode.Parse(upstreamOutboundJson)
+            ?? throw new InvalidOperationException("Некорректный JSON outbound для sing-box.");
+        outboundNode["tag"] = "proxy";
+
+        JsonArray inbounds = new();
+        if (mixedListenPort is > 0)
+        {
+            inbounds.Add(new JsonObject
+            {
+                ["type"] = "mixed",
+                ["tag"] = "mixed-in",
+                ["listen"] = "127.0.0.1",
+                ["listen_port"] = mixedListenPort.Value
+            });
+        }
+
+        inbounds.Add(new JsonObject
+        {
+            ["type"] = "tun",
+            ["tag"] = "tun-in",
+            ["interface_name"] = "IpGuardTun",
+            ["address"] = new JsonArray("198.18.0.1/30"),
+            ["auto_route"] = true,
+            ["strict_route"] = true,
+            ["stack"] = "mixed"
+        });
+
+        JsonArray routeRules = new()
+        {
+            new JsonObject { ["action"] = "sniff" },
+            new JsonObject { ["protocol"] = "dns", ["action"] = "hijack-dns" },
+            new JsonObject { ["ip_is_private"] = true, ["outbound"] = "direct" },
+            new JsonObject
+            {
+                ["process_name"] = new JsonArray("awg-wireproxy.exe", "ssh.exe"),
+                ["outbound"] = "direct"
+            }
+        };
+
+        if (!string.IsNullOrWhiteSpace(bypassEndpointHost) &&
+            IPAddress.TryParse(bypassEndpointHost.Trim(), out IPAddress? parsedBypassIp) &&
+            parsedBypassIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            routeRules.Add(new JsonObject
+            {
+                ["ip_cidr"] = new JsonArray($"{parsedBypassIp}/32"),
+                ["outbound"] = "direct"
+            });
+        }
+
+        if (upstreamTcpOnly)
+        {
+            // Force QUIC/HTTP3 browsers & apps to fall back immediately to HTTPS/TCP over TCP-only SOCKS5/HTTP.
+            routeRules.Add(new JsonObject
+            {
+                ["network"] = "udp",
+                ["port"] = 443,
+                ["action"] = "reject"
+            });
+        }
+
+        JsonObject root = new()
+        {
+            ["log"] = new JsonObject
+            {
+                ["level"] = "warn"
+            },
+            ["dns"] = new JsonObject
+            {
+                ["servers"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["tag"] = "dns-remote",
+                        ["type"] = "tcp",
+                        ["server"] = "1.1.1.1",
+                        ["server_port"] = 53,
+                        ["detour"] = "proxy"
+                    },
+                    new JsonObject
+                    {
+                        ["tag"] = "dns-local",
+                        ["type"] = "local"
+                    }
+                },
+                ["rules"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["process_name"] = new JsonArray("awg-wireproxy.exe", "ssh.exe"),
+                        ["server"] = "dns-local"
+                    }
+                },
+                ["final"] = "dns-remote",
+                ["strategy"] = "ipv4_only"
+            },
+            ["inbounds"] = inbounds,
+            ["outbounds"] = new JsonArray
+            {
+                outboundNode,
+                new JsonObject
+                {
+                    ["type"] = "direct",
+                    ["tag"] = "direct"
+                }
+            },
+            ["route"] = new JsonObject
+            {
+                ["auto_detect_interface"] = true,
+                ["default_domain_resolver"] = "dns-local",
+                ["rules"] = routeRules,
                 ["final"] = "proxy"
             }
         };

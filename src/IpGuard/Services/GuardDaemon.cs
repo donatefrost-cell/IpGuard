@@ -293,6 +293,7 @@ public sealed class GuardDaemon : IDisposable
     private DateTime _lastAutostartSweepUtc = DateTime.MinValue;
     private DateTime _lastAnySiteToastUtc = DateTime.MinValue;
     private DateTime _lastTzWatchdogUtc = DateTime.MinValue;
+    private DateTime _ignoreNetworkTransitionUntilUtc = DateTime.MinValue;
     private long _lastVpnTunnelCheckTicks;
     private bool _cachedHasVpnTunnel;
     private bool _wasAllowedOnLastCheck;
@@ -301,6 +302,8 @@ public sealed class GuardDaemon : IDisposable
     private volatile bool _hasRunningNonBypassedGuardedApp;
     private volatile bool _isVpnCurrentlyConnected;
     private volatile bool _siteGuardEnabledAndProtected;
+    private volatile bool _switchingWholeDeviceMode;
+    private bool _wasWholeDeviceTunActive;
     private bool _disposed;
 
     public IpCheckResult? LastIpCheck { get; private set; }
@@ -1167,6 +1170,7 @@ public sealed class GuardDaemon : IDisposable
         }
 
         bool useBridge = snap.IsAppRoutedThroughBridge(target);
+        bool wholeDeviceTun = useBridge && snap.BridgeWholeDeviceMode && _bridgeManager.IsRunning && _bridgeManager.IsTunActive;
         string? tz = null;
         string? bridgeProxyUrl = null;
         if (useBridge)
@@ -1182,7 +1186,7 @@ public sealed class GuardDaemon : IDisposable
                 return (false, $"Нет выхода через мост VPS: {bridgeCheck.ErrorMessage ?? "проверьте конфиг"}.");
             }
 
-            bridgeProxyUrl = _bridgeManager.LocalHttpProxyUrl;
+            bridgeProxyUrl = wholeDeviceTun ? null : _bridgeManager.LocalHttpProxyUrl;
             VpnGeoProfile? bridgeGeo = _bridgeManager.LastBridgeGeo;
             if (bridgeGeo is null && !string.IsNullOrWhiteSpace(bridgeCheck.DetectedIp))
             {
@@ -1231,7 +1235,7 @@ public sealed class GuardDaemon : IDisposable
             _ = _processInspector.TerminateProcesses(liveApp.ExeName);
             DisarmSessionLocked(liveApp, bypassPinOnce: false, isWindowRestore: false);
             TryUnblockApp(liveApp.Id);
-            if (_config.IsAppRoutedThroughBridge(liveApp))
+            if (_config.IsAppRoutedThroughBridge(liveApp) && !IsWholeDeviceTunActiveLocked())
             {
                 TryApplyBridgeOnlyFirewall(liveApp);
             }
@@ -1896,7 +1900,7 @@ public sealed class GuardDaemon : IDisposable
             if (!_config.ProtectionEnabled || !app.Enabled)
             {
                 DisarmSessionLocked(app, bypassPinOnce: false, isWindowRestore);
-                string? passthroughBridge = _config.IsAppRoutedThroughBridge(app) && _bridgeManager.IsRunning
+                string? passthroughBridge = _config.IsAppRoutedThroughBridge(app) && _bridgeManager.IsRunning && !IsWholeDeviceTunActiveLocked()
                     ? _bridgeManager.LocalHttpProxyUrl
                     : null;
                 return AllowedResponse(app, LastIpCheck?.DetectedIp, _config.ProtectionEnabled, _config.AllowedIps, ResolveTargetTimezone(_config, CurrentVpnGeo), _config.MaskAppGeoAndWebRtc, _config.ForceEnglishBrowserUi, passthroughBridge);
@@ -2005,18 +2009,29 @@ public sealed class GuardDaemon : IDisposable
 
                 if (bridgeCheck.Success)
                 {
+                    bool tunActive = IsWholeDeviceTunActiveLocked();
                     if (_config.IsolateGuardedApps)
                     {
                         _privacyIsolationManager.ApplyIsolation(liveApp);
                         TryApplyIsolationFirewall(liveApp);
                     }
 
-                    TryApplyBridgeOnlyFirewall(liveApp);
+                    if (tunActive)
+                    {
+                        TryRemoveBridgeOnlyFirewall(liveApp.Id);
+                    }
+                    else
+                    {
+                        TryApplyBridgeOnlyFirewall(liveApp);
+                    }
+
                     DisarmSessionLocked(liveApp, bypassPinOnce: false, isWindowRestore);
                     string? activeTz = ResolveTargetTimezone(_config, bridgeGeo ?? _bridgeManager.LastBridgeGeo ?? CurrentVpnGeo);
-                    Log(ActivityLevel.Allow, $"Разрешён запуск {liveApp.DisplayName} через мост VPS (IP {bridgeCheck.DetectedIp}).");
+                    Log(ActivityLevel.Allow, tunActive
+                        ? $"Разрешён запуск {liveApp.DisplayName} через TUN-мост VPS (IP {bridgeCheck.DetectedIp})."
+                        : $"Разрешён запуск {liveApp.DisplayName} через мост VPS (IP {bridgeCheck.DetectedIp}).");
                     StateChanged?.Invoke();
-                    return AllowedResponse(liveApp, bridgeCheck.DetectedIp, _config.ProtectionEnabled, _config.AllowedIps, activeTz, _config.MaskAppGeoAndWebRtc, _config.ForceEnglishBrowserUi, _bridgeManager.LocalHttpProxyUrl);
+                    return AllowedResponse(liveApp, bridgeCheck.DetectedIp, _config.ProtectionEnabled, _config.AllowedIps, activeTz, _config.MaskAppGeoAndWebRtc, _config.ForceEnglishBrowserUi, tunActive ? null : _bridgeManager.LocalHttpProxyUrl);
                 }
 
                 if (!isWindowRestore) TryArmApp(liveApp);
@@ -2119,8 +2134,20 @@ public sealed class GuardDaemon : IDisposable
             SyncHostsSiteBlockerLocked(forceFailClosed: true);
 
             DateTime now = _utcNow();
+            bool bridgeRunning = _bridgeManager.IsRunning;
+            bool wholeDeviceTun = IsWholeDeviceTunActiveLocked();
             foreach (GuardedApp app in _config.GuardedApps.Where(a => a.Enabled))
             {
+                bool hasTaskbar = _windowInspector.HasTaskbarWindow(app.ExeName);
+                bool appIsolatedOnLoopbackBridge = bridgeRunning &&
+                                                   !wholeDeviceTun &&
+                                                   _config.IsAppRoutedThroughBridge(app);
+                if (appIsolatedOnLoopbackBridge && hasTaskbar)
+                {
+                    // Loopback bridge + IpGuard_BridgeOnly_* keep the app strictly off host NICs during network transitions.
+                    continue;
+                }
+
                 if (_activeSessions.TryGetValue(app.Id, out DisarmedSession? session))
                 {
                     if (session.BypassPinOnce)
@@ -2130,7 +2157,7 @@ public sealed class GuardDaemon : IDisposable
 
                     // Only force recheck immediately if the app is currently hidden in tray.
                     // Open/taskbar apps get fail-closed firewall cut without UI bounce until IP mismatch is confirmed.
-                    if (!_windowInspector.HasTaskbarWindow(app.ExeName) && !session.RequiresRecheck)
+                    if (!hasTaskbar && !session.RequiresRecheck)
                     {
                         session.RequiresRecheck = true;
                         session.LockedFromTray = true;
@@ -2139,7 +2166,6 @@ public sealed class GuardDaemon : IDisposable
                 }
                 else if (_processInspector.IsProcessRunning(app.ExeName))
                 {
-                    bool hasTaskbar = _windowInspector.HasTaskbarWindow(app.ExeName);
                     _activeSessions[app.Id] = new DisarmedSession
                     {
                         AppId = app.Id,
@@ -2557,23 +2583,40 @@ public sealed class GuardDaemon : IDisposable
                         bool appNetOk = appUsesBridge ? _bridgeManager.IsRunning : allowedNow;
                         if (appNetOk)
                         {
+                            bool hasTaskbar = _windowInspector.HasTaskbarWindow(app.ExeName);
                             if (_activeSessions.TryGetValue(app.Id, out DisarmedSession? s))
                             {
-                                bool hasTaskbar = _windowInspector.HasTaskbarWindow(app.ExeName);
                                 if (!s.RequiresRecheck)
                                 {
                                     if (hasTaskbar)
                                     {
+                                        if (appUsesBridge && !IsWholeDeviceTunActiveLocked())
+                                        {
+                                            TryApplyBridgeOnlyFirewall(app);
+                                        }
                                         TryUnblockApp(app.Id);
                                     }
                                 }
                                 else if (hasTaskbar && s.HiddenSinceUtc is null)
                                 {
+                                    if (appUsesBridge && !IsWholeDeviceTunActiveLocked())
+                                    {
+                                        TryApplyBridgeOnlyFirewall(app);
+                                    }
                                     s.RequiresRecheck = false;
                                     s.LockedFromTray = false;
                                     TryUnblockApp(app.Id);
                                     stateChanged = true;
                                 }
+                            }
+                            else if (appUsesBridge && hasTaskbar)
+                            {
+                                if (!IsWholeDeviceTunActiveLocked())
+                                {
+                                    TryApplyBridgeOnlyFirewall(app);
+                                }
+                                DisarmSessionLocked(app, bypassPinOnce: false, isWindowRestore: true);
+                                stateChanged = true;
                             }
                         }
                         else
@@ -3140,7 +3183,9 @@ public sealed class GuardDaemon : IDisposable
                 TryRemoveIsolationFirewall(app.Id);
             }
 
-            if (_config.IsAppRoutedThroughBridge(app))
+            bool appRoutedViaBridge = _config.IsAppRoutedThroughBridge(app);
+            bool wholeDeviceTunActive = IsWholeDeviceTunActiveLocked();
+            if (appRoutedViaBridge && !wholeDeviceTunActive)
             {
                 TryApplyBridgeOnlyFirewall(app);
             }
@@ -3149,9 +3194,16 @@ public sealed class GuardDaemon : IDisposable
                 TryRemoveBridgeOnlyFirewall(app.Id);
             }
 
+            bool bridgeNetReady = appRoutedViaBridge && _bridgeManager.IsRunning;
             if (_activeSessions.TryGetValue(app.Id, out DisarmedSession? session))
             {
-                if (_config.BlockBackgroundTraffic && session.RequiresRecheck && !session.BypassPinOnce)
+                if (bridgeNetReady && session.RequiresRecheck && session.HiddenSinceUtc is null && _windowInspector.HasTaskbarWindow(app.ExeName))
+                {
+                    session.RequiresRecheck = false;
+                    session.LockedFromTray = false;
+                    TryUnblockApp(app.Id);
+                }
+                else if (_config.BlockBackgroundTraffic && session.RequiresRecheck && !session.BypassPinOnce)
                 {
                     TryBlockApp(app);
                 }
@@ -3160,6 +3212,14 @@ public sealed class GuardDaemon : IDisposable
                     TryUnblockApp(app.Id);
                 }
 
+                continue;
+            }
+
+            if (bridgeNetReady &&
+                _processInspector.IsProcessRunning(app.ExeName) &&
+                _windowInspector.HasTaskbarWindow(app.ExeName))
+            {
+                DisarmSessionLocked(app, bypassPinOnce: false, isWindowRestore: true);
                 continue;
             }
 
@@ -3482,6 +3542,11 @@ public sealed class GuardDaemon : IDisposable
 
     private void OnNetworkChanged(object? sender, EventArgs e)
     {
+        if (_utcNow() < _ignoreNetworkTransitionUntilUtc)
+        {
+            return;
+        }
+
         LockAllForNetworkTransition();
         _ = Task.Run(async () =>
         {
@@ -3492,6 +3557,11 @@ public sealed class GuardDaemon : IDisposable
 
     private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
     {
+        if (_utcNow() < _ignoreNetworkTransitionUntilUtc)
+        {
+            return;
+        }
+
         LockAllForNetworkTransition();
         _ = Task.Run(() => OnNetworkOrTimerTickAsync(forceIpCheck: true));
     }
@@ -3689,6 +3759,202 @@ public sealed class GuardDaemon : IDisposable
         return cloned;
     }
 
+    private bool IsWholeDeviceTunActiveLocked() =>
+        _config.VpsBridgeEnabled &&
+        _config.BridgeWholeDeviceMode &&
+        _bridgeManager.IsRunning &&
+        _bridgeManager.IsTunActive;
+
+    public async Task<(bool Ok, string? ExitIp, bool TunActive, string Message)> StartBridgeWithModeAsync(
+        VpsBridgeProfile profile,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+
+        bool wholeDevice = ConfigSnapshot.BridgeWholeDeviceMode;
+        _ignoreNetworkTransitionUntilUtc = _utcNow().AddSeconds(5);
+        _switchingWholeDeviceMode = true;
+        try
+        {
+            (bool ok, string? exitIp, string msg) = await _bridgeManager.StartAsync(profile, ct).ConfigureAwait(false);
+            if (!ok)
+            {
+                lock (_stateLock)
+                {
+                    _wasWholeDeviceTunActive = false;
+                    SyncRulesLocked(includeAutostartSweep: false);
+                }
+
+                StateChanged?.Invoke();
+                return (false, null, false, msg);
+            }
+
+            bool tunActive = false;
+            if (wholeDevice)
+            {
+                _ignoreNetworkTransitionUntilUtc = _utcNow().AddSeconds(5);
+                (bool tunOk, string tunMsg) = await _bridgeManager.SetWholeDeviceTunAsync(true, ct).ConfigureAwait(false);
+                tunActive = tunOk && _bridgeManager.IsTunActive;
+                msg = tunActive
+                    ? $"{msg} • TUN для всего ПК"
+                    : $"{msg} • Прокси всего ПК ({tunMsg})";
+            }
+
+            lock (_stateLock)
+            {
+                _wasWholeDeviceTunActive = _bridgeManager.IsTunActive;
+                SyncRulesLocked(includeAutostartSweep: false);
+            }
+
+            if (tunActive)
+            {
+                _ = Task.Run(() => RefreshIpNowAsync(CancellationToken.None));
+            }
+
+            StateChanged?.Invoke();
+            return (true, exitIp, tunActive, msg);
+        }
+        finally
+        {
+            _switchingWholeDeviceMode = false;
+        }
+    }
+
+    public async Task<(bool Ok, bool TunActive, string Message)> SetBridgeWholeDeviceModeAsync(
+        bool enable,
+        CancellationToken ct = default)
+    {
+        _switchingWholeDeviceMode = true;
+        try
+        {
+            if (!enable)
+            {
+                _ignoreNetworkTransitionUntilUtc = _utcNow().AddSeconds(4);
+
+                bool shouldDelayTeardown = false;
+                lock (_stateLock)
+                {
+                    bool hadTunOrProxy = _bridgeManager.IsTunActive || _config.OwnedManualSystemProxy;
+                    if (hadTunOrProxy && _config.ProtectionEnabled)
+                    {
+                        SyncHostsSiteBlockerLocked(forceFailClosed: true);
+                        _siteGuardProxy?.CloseAllActiveTunnels();
+                        if (EnforceBridgeStopKillSwitchLocked())
+                        {
+                            shouldDelayTeardown = true;
+                        }
+
+                        foreach (GuardedApp app in _config.GuardedApps.Where(a => a.Enabled))
+                        {
+                            if (_config.IsAppRoutedThroughBridge(app) || _config.BridgeApplyToAllApps)
+                            {
+                                TryApplyBridgeOnlyFirewall(app);
+                            }
+                        }
+                    }
+
+                    _ = SyncBridgeSystemProxyLocked(forceOff: true);
+                }
+
+                if (shouldDelayTeardown)
+                {
+                    await Task.Delay(150, ct).ConfigureAwait(false);
+                }
+
+                await _bridgeManager.SetWholeDeviceTunAsync(false, ct).ConfigureAwait(false);
+
+                lock (_stateLock)
+                {
+                    _wasWholeDeviceTunActive = false;
+                    _config.BridgeWholeDeviceMode = false;
+                    _configStore.Save(_config);
+                    SyncRulesLocked(includeAutostartSweep: false);
+                }
+
+                _ = Task.Run(() => RefreshIpNowAsync(CancellationToken.None));
+                StateChanged?.Invoke();
+                return (true, false, "Режим «Весь трафик устройства» выключен (защищённые приложения под замком без утечек).");
+            }
+
+            bool isRunning;
+            lock (_stateLock)
+            {
+                _config.BridgeWholeDeviceMode = true;
+                _config.VpsBridgeEnabled = true;
+                _configStore.Save(_config);
+                isRunning = _bridgeManager.IsRunning;
+            }
+
+            if (!isRunning)
+            {
+                lock (_stateLock)
+                {
+                    _wasWholeDeviceTunActive = false;
+                    SyncRulesLocked(includeAutostartSweep: false);
+                }
+
+                StateChanged?.Invoke();
+                return (true, false, "Режим «Весь трафик устройства» включён — запустите мост VPS.");
+            }
+
+            _ignoreNetworkTransitionUntilUtc = _utcNow().AddSeconds(5);
+            (bool tunOk, string tunMsg) = await _bridgeManager.SetWholeDeviceTunAsync(true, ct).ConfigureAwait(false);
+
+            lock (_stateLock)
+            {
+                _wasWholeDeviceTunActive = _bridgeManager.IsTunActive;
+                SyncRulesLocked(includeAutostartSweep: false);
+            }
+
+            _ = Task.Run(() => RefreshIpNowAsync(CancellationToken.None));
+            StateChanged?.Invoke();
+
+            bool tunActiveNow = tunOk && _bridgeManager.IsTunActive;
+            if (tunActiveNow)
+            {
+                return (true, true, tunMsg);
+            }
+
+            return (false, false, $"{tunMsg} (активен системный прокси 127.0.0.1:{_bridgeManager.ListenPort}).");
+        }
+        finally
+        {
+            _switchingWholeDeviceMode = false;
+        }
+    }
+
+    public async Task StopBridgeSafelyAsync(CancellationToken ct = default)
+    {
+        _ignoreNetworkTransitionUntilUtc = _utcNow().AddSeconds(4);
+        _switchingWholeDeviceMode = true;
+        try
+        {
+            lock (_stateLock)
+            {
+                EnforceBridgeStopKillSwitchLocked();
+                SyncHostsSiteBlockerLocked(forceFailClosed: true);
+                _siteGuardProxy?.CloseAllActiveTunnels();
+                _ = SyncBridgeSystemProxyLocked(forceOff: true);
+            }
+
+            await Task.Delay(150, ct).ConfigureAwait(false);
+            _bridgeManager.Stop();
+
+            lock (_stateLock)
+            {
+                _wasWholeDeviceTunActive = false;
+                SyncRulesLocked(includeAutostartSweep: false);
+            }
+
+            _ = Task.Run(() => RefreshIpNowAsync(CancellationToken.None));
+            StateChanged?.Invoke();
+        }
+        finally
+        {
+            _switchingWholeDeviceMode = false;
+        }
+    }
+
     private void OnBridgeManagerStateChanged()
     {
         if (_disposed)
@@ -3703,8 +3969,20 @@ public sealed class GuardDaemon : IDisposable
                 bool changed = false;
                 lock (_stateLock)
                 {
+                    bool tunNow = _bridgeManager.IsTunActive;
+                    bool tunDroppedUnexpectedly = _wasWholeDeviceTunActive && !tunNow && !_switchingWholeDeviceMode;
+                    _wasWholeDeviceTunActive = tunNow;
+
                     if (!_bridgeManager.IsRunning)
                     {
+                        if (EnforceBridgeStopKillSwitchLocked())
+                        {
+                            changed = true;
+                        }
+                    }
+                    else if (tunDroppedUnexpectedly && _config.VpsBridgeEnabled && _config.BridgeWholeDeviceMode)
+                    {
+                        // TUN dropped unexpectedly while bridge engine stayed alive -> fail-closed guard before fallback.
                         if (EnforceBridgeStopKillSwitchLocked())
                         {
                             changed = true;
@@ -3716,6 +3994,7 @@ public sealed class GuardDaemon : IDisposable
                         changed = true;
                     }
 
+                    SyncRulesLocked(includeAutostartSweep: false);
                     SyncHostsSiteBlockerLocked();
                 }
 
@@ -3733,23 +4012,33 @@ public sealed class GuardDaemon : IDisposable
 
     private bool SyncBridgeSystemProxyLocked(bool forceOff = false)
     {
-        bool shouldApplyWholeDevice = !forceOff &&
-                                      !_disposed &&
-                                      _config.VpsBridgeEnabled &&
-                                      _config.BridgeWholeDeviceMode &&
-                                      _bridgeManager.IsRunning &&
-                                      _bridgeManager.ListenPort > 0;
+        bool shouldApplyManualSystemProxy = !forceOff &&
+                                            !_disposed &&
+                                            _config.VpsBridgeEnabled &&
+                                            _config.BridgeWholeDeviceMode &&
+                                            _bridgeManager.IsRunning &&
+                                            _bridgeManager.ListenPort > 0 &&
+                                            !_bridgeManager.IsTunActive;
 
-        if (!shouldApplyWholeDevice && !_config.OwnedManualSystemProxy)
+        if (!shouldApplyManualSystemProxy && !_config.OwnedManualSystemProxy)
         {
+            if (IsWholeDeviceTunActiveLocked())
+            {
+                _siteGuardProxy?.SetFailClosedUpstream(false);
+            }
+
             return false;
         }
 
-        if (!shouldApplyWholeDevice)
+        if (!shouldApplyManualSystemProxy)
         {
             // Zero-leak order: close active browser sockets and engage hosts sinkhole BEFORE lifting Windows proxy.
-            SyncHostsSiteBlockerLocked(forceFailClosed: true);
-            _siteGuardProxy?.CloseAllActiveTunnels();
+            if (!IsWholeDeviceTunActiveLocked())
+            {
+                SyncHostsSiteBlockerLocked(forceFailClosed: true);
+                _siteGuardProxy?.CloseAllActiveTunnels();
+            }
+
             _siteGuardProxy?.SetFailClosedUpstream(false);
 
             bool owned = _config.OwnedManualSystemProxy;
