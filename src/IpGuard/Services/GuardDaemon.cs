@@ -1126,7 +1126,7 @@ public sealed class GuardDaemon : IDisposable
             return (false, "Приложение не найдено в списке IpGuard.");
         }
 
-        bool useBridge = snap.VpsBridgeEnabled && target.UseVpsBridge;
+        bool useBridge = snap.IsAppRoutedThroughBridge(target);
         string? tz = null;
         string? bridgeProxyUrl = null;
         if (useBridge)
@@ -1191,7 +1191,7 @@ public sealed class GuardDaemon : IDisposable
             _ = _processInspector.TerminateProcesses(liveApp.ExeName);
             DisarmSessionLocked(liveApp, bypassPinOnce: false, isWindowRestore: false);
             TryUnblockApp(liveApp.Id);
-            if (liveApp.UseVpsBridge && _config.VpsBridgeEnabled)
+            if (_config.IsAppRoutedThroughBridge(liveApp))
             {
                 TryApplyBridgeOnlyFirewall(liveApp);
             }
@@ -1855,7 +1855,7 @@ public sealed class GuardDaemon : IDisposable
             if (!_config.ProtectionEnabled || !app.Enabled)
             {
                 DisarmSessionLocked(app, bypassPinOnce: false, isWindowRestore);
-                string? passthroughBridge = _config.VpsBridgeEnabled && app.UseVpsBridge && _bridgeManager.IsRunning
+                string? passthroughBridge = _config.IsAppRoutedThroughBridge(app) && _bridgeManager.IsRunning
                     ? _bridgeManager.LocalHttpProxyUrl
                     : null;
                 return AllowedResponse(app, LastIpCheck?.DetectedIp, _config.ProtectionEnabled, _config.AllowedIps, ResolveTargetTimezone(_config, CurrentVpnGeo), _config.MaskAppGeoAndWebRtc, _config.ForceEnglishBrowserUi, passthroughBridge);
@@ -1916,7 +1916,7 @@ public sealed class GuardDaemon : IDisposable
         bool useBridgeRoute;
         lock (_stateLock)
         {
-            useBridgeRoute = _config.VpsBridgeEnabled && appSnapshot.UseVpsBridge;
+            useBridgeRoute = _config.IsAppRoutedThroughBridge(appSnapshot);
         }
 
         if (useBridgeRoute)
@@ -2506,7 +2506,7 @@ public sealed class GuardDaemon : IDisposable
                 {
                     foreach (GuardedApp app in runningGuarded)
                     {
-                        bool appUsesBridge = _config.VpsBridgeEnabled && app.UseVpsBridge;
+                        bool appUsesBridge = _config.IsAppRoutedThroughBridge(app);
                         bool appNetOk = appUsesBridge ? _bridgeManager.IsRunning : allowedNow;
                         if (appNetOk)
                         {
@@ -3086,7 +3086,7 @@ public sealed class GuardDaemon : IDisposable
                 TryRemoveIsolationFirewall(app.Id);
             }
 
-            if (_config.VpsBridgeEnabled && app.UseVpsBridge)
+            if (_config.IsAppRoutedThroughBridge(app))
             {
                 TryApplyBridgeOnlyFirewall(app);
             }
@@ -3622,6 +3622,7 @@ public sealed class GuardDaemon : IDisposable
             GuardedApps = src.GuardedApps.Select(CloneApp).ToList(),
             VpnClients = src.VpnClients.Select(CloneVpnClient).ToList(),
             VpsBridgeEnabled = src.VpsBridgeEnabled,
+            BridgeApplyToAllApps = src.BridgeApplyToAllApps,
             ActiveVpsBridgeProfileId = src.ActiveVpsBridgeProfileId,
             VpsBridgeProfiles = src.VpsBridgeProfiles.Select(CloneVpsBridgeProfile).ToList()
         };

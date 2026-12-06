@@ -21,7 +21,8 @@
         </Grid.RowDefinitions>
 
         <StackPanel Grid.Row="0" Margin="0,0,0,12">
-            <TextBlock Text="Добавить конфиг VPS / AmneziaWG / VLESS"
+            <TextBlock x:Name="DialogTitleText"
+                       Text="Добавить конфиг VPS / AmneziaWG / VLESS"
                        FontSize="16.5"
                        FontWeight="Bold"
                        Foreground="{StaticResource TextPrimaryBrush}"/>
@@ -37,6 +38,8 @@
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="10"/>
                 <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="8"/>
+                <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <StackPanel Grid.Column="0">
                 <TextBlock Text="Название профиля (необязательно)"
@@ -49,10 +52,18 @@
                          FontSize="12.5"/>
             </StackPanel>
             <Button Grid.Column="2"
-                    Content="Выбрать .conf файл..."
+                    Content="Вставить из буфера"
+                    Style="{StaticResource GhostButton}"
+                    VerticalAlignment="Bottom"
+                    Height="34"
+                    Padding="10,0"
+                    Click="PasteClipboard_Click"/>
+            <Button Grid.Column="4"
+                    Content="Выбрать .conf..."
                     Style="{StaticResource SecondaryButton}"
                     VerticalAlignment="Bottom"
                     Height="34"
+                    Padding="12,0"
                     Click="PickConfFile_Click"/>
         </Grid>
 
@@ -128,7 +139,8 @@
                         Padding="14,7"
                         Margin="0,0,8,0"
                         Click="Cancel_Click"/>
-                <Button Content="Сохранить конфиг"
+                <Button x:Name="SaveButton"
+                        Content="Сохранить конфиг"
                         Style="{StaticResource PrimaryButton}"
                         Padding="14,7"
                         Click="Save_Click"/>

@@ -1471,7 +1471,8 @@
 
         <!-- Tab 4: Optional Extra Tools (IP Reputation, Updates, Device Reset, Trace Scanner) -->
         <Grid x:Name="TabExtrasPanel" Grid.Row="3" Visibility="Collapsed" Margin="0,0,0,12">
-            <ScrollViewer VerticalScrollBarVisibility="Auto"
+            <ScrollViewer x:Name="TabExtrasScrollViewer"
+                          VerticalScrollBarVisibility="Auto"
                           HorizontalScrollBarVisibility="Disabled"
                           Padding="0,0,4,0">
                 <StackPanel>
@@ -1502,7 +1503,7 @@
                                         Padding="9,3"
                                         VerticalAlignment="Top">
                                     <TextBlock x:Name="AppVersionBadgeText"
-                                               Text="v1.1.1"
+                                               Text="v1.2.2"
                                                FontFamily="Consolas"
                                                FontSize="11.5"
                                                FontWeight="SemiBold"
@@ -1676,9 +1677,9 @@
                     </Border>
 
                     <!-- Card 4: Universal VPS / AmneziaWG / VLESS Local Bridge -->
-                    <Border Style="{StaticResource CardBorder}" Padding="16,13">
+                    <Border Style="{StaticResource CardBorder}" Padding="16,14">
                         <StackPanel>
-                            <Grid Margin="0,0,0,8">
+                            <Grid Margin="0,0,0,10">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
@@ -1688,7 +1689,7 @@
                                                FontWeight="SemiBold"
                                                FontSize="14.5"
                                                Foreground="{StaticResource TextPrimaryBrush}"/>
-                                    <TextBlock Text="Поднимает локальный мост только на 127.0.0.1 и пускает выбранные программы (Claude, ChatGPT, Cursor) напрямую через ваш конфиг AmneziaWG (.conf / vpn://), VLESS, Hysteria2, SSH или SOCKS5."
+                                    <TextBlock Text="Локальный прокси-мост на 127.0.0.1 для AmneziaWG (.conf / vpn://), WireGuard, VLESS, Hysteria2, SSH и SOCKS5."
                                                Foreground="{StaticResource TextSecondaryBrush}"
                                                FontSize="11.5"
                                                TextWrapping="Wrap"
@@ -1710,51 +1711,203 @@
                                 </Border>
                             </Grid>
 
+                            <!-- Hero Connection Box -->
+                            <Border Background="#0F1420"
+                                    BorderBrush="#222B3F"
+                                    BorderThickness="1"
+                                    CornerRadius="10"
+                                    Padding="13,11"
+                                    Margin="0,0,0,10">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
+                                        <Ellipse x:Name="VpsBridgeHeroDot"
+                                                 Width="10"
+                                                 Height="10"
+                                                 Fill="#64748B"
+                                                 VerticalAlignment="Center"
+                                                 Margin="0,0,10,0"/>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <StackPanel Orientation="Horizontal">
+                                                <TextBlock x:Name="VpsBridgeHeroTitle"
+                                                           Text="Нет активного конфига"
+                                                           Foreground="{StaticResource TextPrimaryBrush}"
+                                                           FontWeight="SemiBold"
+                                                           FontSize="13.5"
+                                                           VerticalAlignment="Center"/>
+                                                <Border x:Name="VpsBridgeHeroKindBadge"
+                                                        Background="#182133"
+                                                        BorderBrush="#2A3852"
+                                                        BorderThickness="1"
+                                                        CornerRadius="5"
+                                                        Padding="6,1"
+                                                        Margin="8,0,0,0"
+                                                        VerticalAlignment="Center"
+                                                        Visibility="Collapsed">
+                                                    <TextBlock x:Name="VpsBridgeHeroKindText"
+                                                               Text="AmneziaWG"
+                                                               Foreground="#93C5FD"
+                                                               FontSize="10"
+                                                               FontWeight="SemiBold"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock x:Name="VpsBridgeHeroSubtitle"
+                                                       Text="Добавьте конфиг ниже и нажмите «Подключить»"
+                                                       Foreground="{StaticResource TextMutedBrush}"
+                                                       FontFamily="Consolas"
+                                                       FontSize="11"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       Margin="0,2,0,0"/>
+                                        </StackPanel>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button x:Name="CheckVpsBridgeIpButton"
+                                                Content="Проверить IP"
+                                                Style="{StaticResource SecondaryButton}"
+                                                Padding="11,6"
+                                                FontSize="12"
+                                                Margin="0,0,8,0"
+                                                Click="CheckVpsBridgeIp_Click"/>
+                                        <Button x:Name="ToggleVpsBridgeRunButton"
+                                                Content="Подключить"
+                                                Style="{StaticResource PrimaryButton}"
+                                                Padding="14,6"
+                                                FontSize="12"
+                                                Click="ToggleVpsBridgeRun_Click"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+
+                            <!-- Inline Dark Feedback Banner -->
+                            <Border x:Name="VpsBridgeFeedbackBanner"
+                                    Background="#141925"
+                                    BorderBrush="#252F45"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="11,8"
+                                    Margin="0,0,0,10"
+                                    Visibility="Collapsed">
+                                <TextBlock x:Name="VpsBridgeFeedbackText"
+                                           FontSize="11.5"
+                                           Foreground="{StaticResource TextSecondaryBrush}"
+                                           TextWrapping="Wrap"/>
+                            </Border>
+
                             <CheckBox x:Name="VpsBridgeEnabledCheck"
                                       Style="{StaticResource ToggleSwitchCheckBox}"
-                                      Content="Включить локальный мост VPS (127.0.0.1) для отмеченных программ"
+                                      Content="Включить маршрут через локальный мост VPS (127.0.0.1)"
                                       Margin="0,0,0,10"
                                       Click="VpsBridgeEnabledCheck_Click"/>
 
-                            <WrapPanel Margin="0,0,0,8">
-                                <Button Content="+ Добавить конфиг / ключ"
-                                        Style="{StaticResource PrimaryButton}"
-                                        Padding="12,6"
-                                        Margin="0,0,8,4"
-                                        Click="AddVpsBridgeProfile_Click"/>
-                                <Button x:Name="ToggleVpsBridgeRunButton"
-                                        Content="Запустить мост"
-                                        Style="{StaticResource SecondaryButton}"
-                                        Padding="12,6"
-                                        Margin="0,0,8,4"
-                                        Click="ToggleVpsBridgeRun_Click"/>
-                                <Button x:Name="CheckVpsBridgeIpButton"
-                                        Content="Проверить IP моста"
-                                        Style="{StaticResource GhostButton}"
-                                        Padding="11,6"
-                                        Margin="0,0,8,4"
-                                        Click="CheckVpsBridgeIp_Click"/>
-                                <Button x:Name="DownloadBridgeEnginesButton"
-                                        Content="Скачать ядра (AWG + sing-box)"
-                                        Style="{StaticResource GhostButton}"
-                                        Padding="11,6"
-                                        Margin="0,0,0,4"
-                                        Click="DownloadBridgeEngines_Click"/>
-                            </WrapPanel>
+                            <!-- Compact App Routing Strip -->
+                            <Border Background="#121724"
+                                    BorderBrush="#1F273A"
+                                    BorderThickness="1"
+                                    CornerRadius="9"
+                                    Padding="12,10"
+                                    Margin="0,0,0,12">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,12,0">
+                                        <TextBlock Text="Приложения через мост"
+                                                   Foreground="{StaticResource TextPrimaryBrush}"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="12"/>
+                                        <TextBlock x:Name="BridgeAppsSummaryText"
+                                                   Text="Выбраны все приложения (по умолчанию)"
+                                                   Foreground="{StaticResource TextMutedBrush}"
+                                                   FontSize="11"
+                                                   Margin="0,1,0,7"/>
+                                        <StackPanel Orientation="Horizontal">
+                                            <ItemsControl x:Name="BridgeAppsIconStrip">
+                                                <ItemsControl.ItemsPanel>
+                                                    <ItemsPanelTemplate>
+                                                        <StackPanel Orientation="Horizontal"/>
+                                                    </ItemsPanelTemplate>
+                                                </ItemsControl.ItemsPanel>
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Border Width="28"
+                                                                Height="28"
+                                                                CornerRadius="7"
+                                                                Background="#1A2233"
+                                                                BorderBrush="#27324A"
+                                                                BorderThickness="1"
+                                                                Margin="0,0,6,0"
+                                                                ToolTip="{Binding DisplayName}">
+                                                            <Image Source="{Binding IconSource}"
+                                                                   Width="21"
+                                                                   Height="21"
+                                                                   RenderOptions.BitmapScalingMode="HighQuality"
+                                                                   SnapsToDevicePixels="True"
+                                                                   HorizontalAlignment="Center"
+                                                                   VerticalAlignment="Center"/>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                            <Border x:Name="BridgeAppsMoreBadge"
+                                                    Background="#1B2335"
+                                                    BorderBrush="#2A364F"
+                                                    BorderThickness="1"
+                                                    CornerRadius="7"
+                                                    Height="28"
+                                                    Padding="8,0"
+                                                    Visibility="Collapsed">
+                                                <TextBlock x:Name="BridgeAppsMoreText"
+                                                           Text="+0"
+                                                           Foreground="#94A3B8"
+                                                           FontSize="11"
+                                                           FontWeight="SemiBold"
+                                                           VerticalAlignment="Center"/>
+                                            </Border>
+                                        </StackPanel>
+                                    </StackPanel>
+                                    <Button Grid.Column="1"
+                                            Content="Настроить приложения..."
+                                            Style="{StaticResource SecondaryButton}"
+                                            Padding="12,7"
+                                            FontSize="12"
+                                            VerticalAlignment="Center"
+                                            Click="ConfigureBridgeApps_Click"/>
+                                </Grid>
+                            </Border>
 
-                            <TextBlock x:Name="BridgeEnginesStatusText"
-                                       Text="Ядра: ..."
-                                       Foreground="{StaticResource TextMutedBrush}"
-                                       FontSize="11"
-                                       Margin="0,0,0,8"/>
+                            <!-- Saved Configs Header & Actions -->
+                            <Grid Margin="0,0,0,7">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0"
+                                           Text="Сохранённые конфиги (шифруются DPAPI):"
+                                           Foreground="{StaticResource TextSecondaryBrush}"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           VerticalAlignment="Center"/>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                    <Button x:Name="DownloadBridgeEnginesButton"
+                                            Content="Ядра: ..."
+                                            Style="{StaticResource GhostButton}"
+                                            Padding="10,5"
+                                            FontSize="11"
+                                            Margin="0,0,8,0"
+                                            Click="DownloadBridgeEngines_Click"/>
+                                    <Button Content="+ Добавить конфиг"
+                                            Style="{StaticResource PrimaryButton}"
+                                            Padding="11,5"
+                                            FontSize="11.5"
+                                            Click="AddVpsBridgeProfile_Click"/>
+                                </StackPanel>
+                            </Grid>
 
-                            <TextBlock Text="Сохранённые конфиги (шифруются DPAPI):"
-                                       Foreground="{StaticResource TextSecondaryBrush}"
-                                       FontSize="11.5"
-                                       FontWeight="SemiBold"
-                                       Margin="0,0,0,6"/>
-
-                            <ItemsControl x:Name="VpsBridgeProfilesList" Margin="0,0,0,10">
+                            <ItemsControl x:Name="VpsBridgeProfilesList">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
                                         <Border Background="{Binding CardBg}"
@@ -1766,6 +1919,7 @@
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
                                                     <ColumnDefinition Width="Auto"/>
                                                     <ColumnDefinition Width="Auto"/>
                                                     <ColumnDefinition Width="Auto"/>
@@ -1788,7 +1942,7 @@
                                                         CornerRadius="6"
                                                         Padding="7,2"
                                                         VerticalAlignment="Center"
-                                                        Margin="0,0,8,0">
+                                                        Margin="0,0,6,0">
                                                     <TextBlock Text="{Binding KindLabel}"
                                                                Foreground="#93C5FD"
                                                                FontSize="10.5"
@@ -1803,6 +1957,14 @@
                                                         Tag="{Binding Id}"
                                                         Click="SelectVpsBridgeProfile_Click"/>
                                                 <Button Grid.Column="3"
+                                                        Content="Изменить"
+                                                        Style="{StaticResource SecondaryButton}"
+                                                        Padding="9,4"
+                                                        FontSize="11"
+                                                        Margin="0,0,6,0"
+                                                        Tag="{Binding Id}"
+                                                        Click="EditVpsBridgeProfile_Click"/>
+                                                <Button Grid.Column="4"
                                                         Content="Удалить"
                                                         Style="{StaticResource DangerButton}"
                                                         Padding="8,4"
@@ -1811,29 +1973,6 @@
                                                         Click="RemoveVpsBridgeProfile_Click"/>
                                             </Grid>
                                         </Border>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
-
-                            <TextBlock Text="Программы, работающие через мост (остальные идут через системный VPN):"
-                                       Foreground="{StaticResource TextSecondaryBrush}"
-                                       FontSize="11.5"
-                                       Margin="0,0,0,6"/>
-                            <ItemsControl x:Name="BridgeAppsWrapControl">
-                                <ItemsControl.ItemsPanel>
-                                    <ItemsPanelTemplate>
-                                        <WrapPanel Orientation="Horizontal"/>
-                                    </ItemsPanelTemplate>
-                                </ItemsControl.ItemsPanel>
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate>
-                                        <CheckBox Style="{StaticResource ToggleSwitchCheckBox}"
-                                                  Content="{Binding DisplayName}"
-                                                  IsChecked="{Binding UseVpsBridge, Mode=OneWay}"
-                                                  Tag="{Binding AppId}"
-                                                  FontSize="11.5"
-                                                  Margin="0,0,12,5"
-                                                  Click="AppUseBridgeToggle_Click"/>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>

@@ -238,7 +238,9 @@ public static class VpsConfigParser
         string confText,
         string? suggestedNameOverride,
         out ParsedVpsConfig? parsed,
-        out string? errorMessage)
+        out string? errorMessage,
+        string? primaryDns = null,
+        string? secondaryDns = null)
     {
         parsed = null;
         errorMessage = null;
@@ -277,17 +279,47 @@ public static class VpsConfigParser
                 continue;
             }
 
+            if (string.IsNullOrEmpty(val))
+            {
+                // AmneziaVPN often exports empty PresharedKey = or I1 = which breaks wireproxy.
+                continue;
+            }
+
+            if (string.Equals(key, "DNS", StringComparison.OrdinalIgnoreCase))
+            {
+                string resolvedDns1 = !string.IsNullOrWhiteSpace(primaryDns) ? primaryDns.Trim() : "1.1.1.1";
+                string resolvedDns2 = !string.IsNullOrWhiteSpace(secondaryDns) ? secondaryDns.Trim() : "1.0.0.1";
+                string replaced = val
+                    .Replace("$PRIMARY_DNS", resolvedDns1, StringComparison.OrdinalIgnoreCase)
+                    .Replace("$SECONDARY_DNS", resolvedDns2, StringComparison.OrdinalIgnoreCase);
+
+                List<string> dnsItems = replaced
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries)
+                    .Select(s => s.Trim())
+                    .Where(s => !string.IsNullOrWhiteSpace(s) && !s.StartsWith('$'))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                if (dnsItems.Count == 0)
+                {
+                    continue;
+                }
+
+                sanitizedLines.Add($"DNS = {string.Join(", ", dnsItems)}");
+                continue;
+            }
+
             sanitizedLines.Add(line);
 
-            if (string.Equals(key, "PrivateKey", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(val))
+            if (string.Equals(key, "PrivateKey", StringComparison.OrdinalIgnoreCase))
             {
                 hasPrivateKey = true;
             }
-            else if (string.Equals(key, "PublicKey", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(val))
+            else if (string.Equals(key, "PublicKey", StringComparison.OrdinalIgnoreCase))
             {
                 hasPublicKey = true;
             }
-            else if (string.Equals(key, "Endpoint", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(val))
+            else if (string.Equals(key, "Endpoint", StringComparison.OrdinalIgnoreCase))
             {
                 endpoint = val;
             }
@@ -371,6 +403,8 @@ public static class VpsConfigParser
             JsonElement root = doc.RootElement;
             string? description = root.TryGetProperty("description", out JsonElement descEl) ? descEl.GetString() : null;
             string? hostName = root.TryGetProperty("hostName", out JsonElement hostEl) ? hostEl.GetString() : null;
+            string? dns1 = root.TryGetProperty("dns1", out JsonElement dns1El) ? dns1El.GetString() : null;
+            string? dns2 = root.TryGetProperty("dns2", out JsonElement dns2El) ? dns2El.GetString() : null;
 
             if (!root.TryGetProperty("containers", out JsonElement containers) || containers.ValueKind != JsonValueKind.Array)
             {
@@ -386,7 +420,7 @@ public static class VpsConfigParser
                     TryExtractConfigFromAmneziaContainer(awgObj, out string? awgConf) &&
                     awgConf is not null)
                 {
-                    return TryParseWireGuardConf(uriText, awgConf, description ?? hostName, out parsed, out errorMessage);
+                    return TryParseWireGuardConf(uriText, awgConf, description ?? hostName, out parsed, out errorMessage, dns1, dns2);
                 }
 
                 if (cName is not null && cName.Contains("wireguard", StringComparison.OrdinalIgnoreCase) &&
@@ -394,7 +428,7 @@ public static class VpsConfigParser
                     TryExtractConfigFromAmneziaContainer(wgObj, out string? wgConf) &&
                     wgConf is not null)
                 {
-                    return TryParseWireGuardConf(uriText, wgConf, description ?? hostName, out parsed, out errorMessage);
+                    return TryParseWireGuardConf(uriText, wgConf, description ?? hostName, out parsed, out errorMessage, dns1, dns2);
                 }
 
                 if (cName is not null && cName.Contains("xray", StringComparison.OrdinalIgnoreCase) &&

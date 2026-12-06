@@ -91,12 +91,14 @@ public sealed class LocalVpsBridgeManager : IDisposable
                     await File.WriteAllTextAsync(wgConfPath, parsed.ExtractedWgConf!, new UTF8Encoding(false), ct).ConfigureAwait(false);
                     await File.WriteAllTextAsync(proxyConfPath, VpsConfigParser.BuildAwgWireproxyConfig(wgConfPath, httpPort, socksPort), new UTF8Encoding(false), ct).ConfigureAwait(false);
 
-                    Process proc = SpawnEngineProcess(awgExe, ["-c", proxyConfPath], runDir);
-                    bool listening = await WaitForPortAsync(httpPort, proc, TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                    Process proc = SpawnEngineProcess(awgExe, ["-c", proxyConfPath], runDir, out List<string> engineErrors);
+                    bool listening = await WaitForPortAsync(httpPort, proc, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
                     if (!listening)
                     {
                         SafeKillProcess(proc);
-                        startErr = "awg-wireproxy не открыл локальный порт (проверьте параметры Endpoint и ключи конфига).";
+                        startErr = FormatStartFailure(
+                            "awg-wireproxy не открыл локальный порт (проверьте Endpoint, ключи и параметры [Interface]/[Peer]).",
+                            engineErrors);
                         break;
                     }
 
@@ -128,12 +130,14 @@ public sealed class LocalVpsBridgeManager : IDisposable
                     string sbJson = VpsConfigParser.BuildSingBoxRuntimeConfigJson(parsed.SingBoxOutboundJson!, httpPort);
                     await File.WriteAllTextAsync(sbConfPath, sbJson, new UTF8Encoding(false), ct).ConfigureAwait(false);
 
-                    Process proc = SpawnEngineProcess(sbExe, ["run", "-c", sbConfPath], runDir);
-                    bool listening = await WaitForPortAsync(httpPort, proc, TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                    Process proc = SpawnEngineProcess(sbExe, ["run", "-c", sbConfPath], runDir, out List<string> engineErrors);
+                    bool listening = await WaitForPortAsync(httpPort, proc, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
                     if (!listening)
                     {
                         SafeKillProcess(proc);
-                        startErr = "sing-box не смог запустить туннель (проверьте ключ/ссылку).";
+                        startErr = FormatStartFailure(
+                            "sing-box не смог запустить туннель (проверьте ключ/ссылку).",
+                            engineErrors);
                         break;
                     }
 
@@ -181,12 +185,14 @@ public sealed class LocalVpsBridgeManager : IDisposable
                         break;
                     }
 
-                    Process proc = SpawnEngineProcess(sshExe, sshArgs, runDir);
+                    Process proc = SpawnEngineProcess(sshExe, sshArgs, runDir, out List<string> engineErrors);
                     bool listening = await WaitForPortAsync(socksPort, proc, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
                     if (!listening)
                     {
                         SafeKillProcess(proc);
-                        startErr = "SSH-туннель не подключился (проверьте IP, логин и SSH-ключ).";
+                        startErr = FormatStartFailure(
+                            "SSH-туннель не подключился (проверьте IP, логин и SSH-ключ).",
+                            engineErrors);
                         break;
                     }
 
@@ -735,21 +741,73 @@ public sealed class LocalVpsBridgeManager : IDisposable
         return args;
     }
 
-    private static Process SpawnEngineProcess(string exePath, IReadOnlyList<string> args, string workDir)
+    private static Process SpawnEngineProcess(string exePath, IReadOnlyList<string> args, string workDir, out List<string> errorLines)
     {
+        List<string> captured = [];
+        errorLines = captured;
         ProcessStartInfo psi = new()
         {
             FileName = exePath,
             WorkingDirectory = workDir,
             UseShellExecute = false,
-            CreateNoWindow = true
+            CreateNoWindow = true,
+            RedirectStandardError = true,
+            RedirectStandardOutput = true
         };
         foreach (string arg in args)
         {
             psi.ArgumentList.Add(arg);
         }
 
-        return Process.Start(psi) ?? throw new InvalidOperationException($"Не удалось запустить {Path.GetFileName(exePath)}.");
+        Process proc = Process.Start(psi) ?? throw new InvalidOperationException($"Не удалось запустить {Path.GetFileName(exePath)}.");
+        void CollectLine(string? line)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                return;
+            }
+
+            string trimmed = line.Trim();
+            if (trimmed.StartsWith("DEBUG:", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            lock (captured)
+            {
+                if (captured.Count < 25)
+                {
+                    captured.Add(trimmed);
+                }
+            }
+        }
+
+        proc.ErrorDataReceived += (_, e) => CollectLine(e.Data);
+        proc.OutputDataReceived += (_, e) => CollectLine(e.Data);
+        try
+        {
+            proc.BeginErrorReadLine();
+            proc.BeginOutputReadLine();
+        }
+        catch
+        {
+            // Ignore async read setup failures.
+        }
+
+        return proc;
+    }
+
+    private static string FormatStartFailure(string fallbackMessage, List<string> errorLines)
+    {
+        string? lastLine;
+        lock (errorLines)
+        {
+            lastLine = errorLines.LastOrDefault();
+        }
+
+        return string.IsNullOrWhiteSpace(lastLine)
+            ? fallbackMessage
+            : $"{fallbackMessage} Детали: {lastLine}";
     }
 
     private void AttachExitWatcher(Process proc)

@@ -45,8 +45,12 @@ public sealed class GuardConfig
     public List<GuardedApp> GuardedApps { get; set; } = [];
     public List<VpnClientApp> VpnClients { get; set; } = [];
     public bool VpsBridgeEnabled { get; set; }
+    public bool BridgeApplyToAllApps { get; set; } = true;
     public string? ActiveVpsBridgeProfileId { get; set; }
     public List<VpsBridgeProfile> VpsBridgeProfiles { get; set; } = [];
+
+    public bool IsAppRoutedThroughBridge(GuardedApp app) =>
+        VpsBridgeEnabled && (BridgeApplyToAllApps || app.UseVpsBridge);
 
     [JsonIgnore]
     public bool HasPin => !string.IsNullOrWhiteSpace(PinHash) && !string.IsNullOrWhiteSpace(PinSalt);

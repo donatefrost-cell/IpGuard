@@ -6,12 +6,48 @@ namespace IpGuard.UI;
 
 public partial class AddVpsConfigDialog : Window
 {
+    private readonly string? _editingProfileId;
+
     public VpsBridgeProfile? CreatedProfile { get; private set; }
 
-    public AddVpsConfigDialog()
+    public AddVpsConfigDialog(VpsBridgeProfile? existingProfile = null)
     {
         InitializeComponent();
         WindowChromeHelper.EnableDarkTitleBar(this);
+
+        if (existingProfile is not null)
+        {
+            _editingProfileId = existingProfile.Id;
+            Title = "IpGuard (by frost) — Редактировать конфиг VPS / VPN";
+            DialogTitleText.Text = "Редактировать конфиг VPS / VPN";
+            SaveButton.Content = "Сохранить изменения";
+            ProfileNameBox.Text = existingProfile.Name;
+
+            try
+            {
+                string plain = VpsConfigParser.UnprotectSecret(existingProfile.EncryptedPayloadBase64);
+                RawPayloadBox.Text = plain;
+            }
+            catch
+            {
+                ShowError("Не удалось расшифровать старый конфиг (вставьте новый .conf или ссылку).");
+            }
+        }
+    }
+
+    private void PasteClipboard_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (System.Windows.Clipboard.ContainsText())
+            {
+                RawPayloadBox.Text = System.Windows.Clipboard.GetText().Trim();
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowError($"Не удалось прочитать буфер обмена: {ex.Message}");
+        }
     }
 
     private void PickConfFile_Click(object sender, RoutedEventArgs e)
@@ -80,6 +116,7 @@ public partial class AddVpsConfigDialog : Window
 
         CreatedProfile = new VpsBridgeProfile
         {
+            Id = _editingProfileId ?? Guid.NewGuid().ToString("N"),
             Name = name,
             Kind = parsed.Kind,
             EndpointSummary = parsed.EndpointSummary,

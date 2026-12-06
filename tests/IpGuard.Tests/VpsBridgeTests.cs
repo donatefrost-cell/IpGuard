@@ -316,4 +316,82 @@ public sealed class VpsBridgeTests
         Assert.Equal(64, BridgeEngineDownloader.AwgWireproxyExpectedSha256.Length);
         Assert.Equal(64, BridgeEngineDownloader.SingBoxExpectedSha256.Length);
     }
+
+    [Fact]
+    public void VpsConfigParser_SanitizesAmneziaDnsPlaceholders_AndDropsEmptyPresharedKey()
+    {
+        string rawWithPlaceholders = SampleAwgConf
+            .Replace("DNS = 1.1.1.1", "DNS = $PRIMARY_DNS, $SECONDARY_DNS")
+            + "\nPresharedKey =\nI1 =\n";
+
+        Assert.True(VpsConfigParser.TryParse(rawWithPlaceholders, out ParsedVpsConfig? parsedRaw, out string? errRaw), errRaw);
+        Assert.NotNull(parsedRaw?.ExtractedWgConf);
+        Assert.DoesNotContain("$PRIMARY_DNS", parsedRaw!.ExtractedWgConf!, StringComparison.Ordinal);
+        Assert.DoesNotContain("$SECONDARY_DNS", parsedRaw.ExtractedWgConf!, StringComparison.Ordinal);
+        Assert.Contains("DNS = 1.1.1.1, 1.0.0.1", parsedRaw.ExtractedWgConf!, StringComparison.Ordinal);
+        Assert.DoesNotContain("PresharedKey", parsedRaw.ExtractedWgConf!, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("I1 =", parsedRaw.ExtractedWgConf!, StringComparison.OrdinalIgnoreCase);
+
+        string innerJson = JsonSerializer.Serialize(new
+        {
+            description = "Amnezia DNS Substitution",
+            dns1 = "9.9.9.9",
+            dns2 = "149.112.112.112",
+            containers = new[]
+            {
+                new
+                {
+                    container = "amnezia-awg",
+                    awg = new
+                    {
+                        last_config = JsonSerializer.Serialize(new { config = rawWithPlaceholders })
+                    }
+                }
+            }
+        });
+
+        byte[] rawJson = Encoding.UTF8.GetBytes(innerJson);
+        using MemoryStream ms = new();
+        byte[] header = new byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(header, rawJson.Length);
+        ms.Write(header);
+        using (ZLibStream zlib = new(ms, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            zlib.Write(rawJson);
+        }
+
+        string vpnUri = "vpn://" + Convert.ToBase64String(ms.ToArray()).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        Assert.True(VpsConfigParser.TryParse(vpnUri, out ParsedVpsConfig? parsedUri, out string? errUri), errUri);
+        Assert.Contains("DNS = 9.9.9.9, 149.112.112.112", parsedUri!.ExtractedWgConf!, StringComparison.Ordinal);
+        Assert.DoesNotContain("PresharedKey", parsedUri.ExtractedWgConf!, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void GuardConfig_IsAppRoutedThroughBridge_DefaultsToAllApps_AndSupportsSelectiveMode()
+    {
+        GuardedApp appA = new() { Id = "a", DisplayName = "Claude", ExeName = "Claude.exe", UseVpsBridge = false };
+        GuardedApp appB = new() { Id = "b", DisplayName = "Chrome", ExeName = "chrome.exe", UseVpsBridge = true };
+
+        GuardConfig cfg = new()
+        {
+            VpsBridgeEnabled = true,
+            GuardedApps = [appA, appB]
+        };
+
+        // Default BridgeApplyToAllApps == true -> all apps routed through bridge
+        Assert.True(cfg.BridgeApplyToAllApps);
+        Assert.True(cfg.IsAppRoutedThroughBridge(appA));
+        Assert.True(cfg.IsAppRoutedThroughBridge(appB));
+
+        // Selective mode -> only explicitly opted-in apps routed
+        cfg.BridgeApplyToAllApps = false;
+        Assert.False(cfg.IsAppRoutedThroughBridge(appA));
+        Assert.True(cfg.IsAppRoutedThroughBridge(appB));
+
+        // Master switch off -> none routed
+        cfg.VpsBridgeEnabled = false;
+        cfg.BridgeApplyToAllApps = true;
+        Assert.False(cfg.IsAppRoutedThroughBridge(appA));
+        Assert.False(cfg.IsAppRoutedThroughBridge(appB));
+    }
 }

@@ -17,13 +17,13 @@ public static class AppIconExtractor
 
     private static readonly string[] PreferredUnplatedSuffixes =
     [
-        ".targetsize-64_altform-unplated.png",
-        ".targetsize-96_altform-unplated.png",
-        ".targetsize-48_altform-unplated.png",
         ".targetsize-256_altform-unplated.png",
-        ".targetsize-64.png",
+        ".targetsize-96_altform-unplated.png",
+        ".targetsize-64_altform-unplated.png",
+        ".targetsize-48_altform-unplated.png",
+        ".targetsize-256.png",
         ".targetsize-96.png",
-        ".targetsize-48.png",
+        ".targetsize-64.png",
         ".scale-200.png",
         ".scale-150.png",
         ".scale-125.png",
@@ -141,11 +141,13 @@ public static class AppIconExtractor
             }
         }
 
-        // 3. Win32 executable icon extraction (64x64 then 48x48, falling back to ExtractAssociatedIcon)
+        // 3. Win32 executable icon extraction (256 -> 128 -> 64 -> 48, falling back to ExtractAssociatedIcon)
         string? exePath = ResolveExePath(app);
         if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath))
         {
-            ImageSource? win32 = TryExtractExeIcon(exePath, 64)
+            ImageSource? win32 = TryExtractExeIcon(exePath, 256)
+                              ?? TryExtractExeIcon(exePath, 128)
+                              ?? TryExtractExeIcon(exePath, 64)
                               ?? TryExtractExeIcon(exePath, 48)
                               ?? TryExtractAssociatedIcon(exePath);
             if (win32 is not null)
@@ -217,7 +219,7 @@ public static class AppIconExtractor
             bmp.BeginInit();
             bmp.CacheOption = BitmapCacheOption.OnLoad;
             bmp.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
-            bmp.DecodePixelWidth = 64;
+            bmp.DecodePixelWidth = 128;
             bmp.UriSource = new Uri(path, UriKind.Absolute);
             bmp.EndInit();
             bmp.Freeze();

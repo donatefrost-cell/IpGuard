@@ -136,11 +136,10 @@ public partial class MainWindow : Window
         public required System.Windows.Media.Brush CardBorder { get; init; }
     }
 
-    public sealed class BridgeAppRouteRow
+    public sealed class BridgeAppIconItem
     {
-        public required string AppId { get; init; }
         public required string DisplayName { get; init; }
-        public required bool UseVpsBridge { get; init; }
+        public required ImageSource IconSource { get; init; }
     }
 
     private readonly GuardDaemon _daemon;
@@ -313,10 +312,12 @@ public partial class MainWindow : Window
             string? tab2ScreenshotPath = Environment.GetEnvironmentVariable("IPGUARD_TAB2_SCREENSHOT_PATH");
             string? tab3ScreenshotPath = Environment.GetEnvironmentVariable("IPGUARD_TAB3_SCREENSHOT_PATH");
             string? tab4ScreenshotPath = Environment.GetEnvironmentVariable("IPGUARD_TAB4_SCREENSHOT_PATH");
+            string? tab4BridgeScreenshotPath = Environment.GetEnvironmentVariable("IPGUARD_TAB4_BRIDGE_SCREENSHOT_PATH");
             if (!string.IsNullOrWhiteSpace(screenshotPath) ||
                 !string.IsNullOrWhiteSpace(tab2ScreenshotPath) ||
                 !string.IsNullOrWhiteSpace(tab3ScreenshotPath) ||
-                !string.IsNullOrWhiteSpace(tab4ScreenshotPath))
+                !string.IsNullOrWhiteSpace(tab4ScreenshotPath) ||
+                !string.IsNullOrWhiteSpace(tab4BridgeScreenshotPath))
             {
                 await Task.Delay(2500);
                 if (!string.IsNullOrWhiteSpace(screenshotPath))
@@ -349,6 +350,17 @@ public partial class MainWindow : Window
                     RefreshAll();
                     UpdateLayout();
                     SaveClientScreenshot(tab4ScreenshotPath);
+                }
+
+                if (!string.IsNullOrWhiteSpace(tab4BridgeScreenshotPath))
+                {
+                    TabExtrasRadio.IsChecked = true;
+                    RefreshAll();
+                    UpdateLayout();
+                    TabExtrasScrollViewer.ScrollToEnd();
+                    UpdateLayout();
+                    await Task.Delay(250);
+                    SaveClientScreenshot(tab4BridgeScreenshotPath);
                 }
 
                 _allowRealClose = true;
@@ -693,7 +705,7 @@ public partial class MainWindow : Window
                 {
                     Id = a.Id,
                     DisplayName = a.DisplayName,
-                    KindLabel = cfg.VpsBridgeEnabled && a.UseVpsBridge ? "Мост VPS" : a.KindLabel,
+                    KindLabel = cfg.IsAppRoutedThroughBridge(a) ? "Мост VPS" : a.KindLabel,
                     PathLine = string.IsNullOrWhiteSpace(a.ExecutablePath) ? a.ExeName : $"{a.ExeName} • {a.ExecutablePath}",
                     Enabled = a.Enabled,
                     StatusText = statusText,
@@ -2826,9 +2838,31 @@ public partial class MainWindow : Window
     {
         VpsBridgeEnabledCheck.IsChecked = cfg.VpsBridgeEnabled;
 
+        string? selectedId = cfg.ActiveVpsBridgeProfileId;
+        if (string.IsNullOrWhiteSpace(selectedId) && cfg.VpsBridgeProfiles.Count > 0)
+        {
+            selectedId = cfg.VpsBridgeProfiles[0].Id;
+        }
+
+        VpsBridgeProfile? activeProfile = cfg.VpsBridgeProfiles.FirstOrDefault(p => string.Equals(p.Id, selectedId, StringComparison.Ordinal))
+            ?? cfg.VpsBridgeProfiles.FirstOrDefault();
+
         bool running = _daemon.BridgeManager.IsRunning;
         int port = _daemon.BridgeManager.ListenPort;
         string? exitIp = _daemon.BridgeManager.LastBridgeExitIp;
+        VpnGeoProfile? bridgeGeo = _daemon.BridgeManager.LastBridgeGeo;
+
+        if (activeProfile is not null)
+        {
+            VpsBridgeHeroTitle.Text = activeProfile.Name;
+            VpsBridgeHeroKindBadge.Visibility = Visibility.Visible;
+            VpsBridgeHeroKindText.Text = VpsConfigParser.GetKindBadgeLabel(activeProfile.Kind);
+        }
+        else
+        {
+            VpsBridgeHeroTitle.Text = "Нет сохранённого конфига";
+            VpsBridgeHeroKindBadge.Visibility = Visibility.Collapsed;
+        }
 
         if (running && port > 0)
         {
@@ -2836,17 +2870,31 @@ public partial class MainWindow : Window
             VpsBridgeStatusBadge.BorderBrush = BrushGreenBorder;
             VpsBridgeStatusText.Foreground = BrushGreenText;
             VpsBridgeStatusText.Text = string.IsNullOrWhiteSpace(exitIp)
-                ? $"Мост 127.0.0.1:{port}"
-                : $"Мост 127.0.0.1:{port} ({exitIp})";
-            ToggleVpsBridgeRunButton.Content = "Остановить мост";
+                ? $"Активен • 127.0.0.1:{port}"
+                : $"Активен • {exitIp}";
+
+            VpsBridgeHeroDot.Fill = BrushGreenDot;
+            string geoPart = bridgeGeo is not null ? $" • {bridgeGeo.CountryCode} ({bridgeGeo.IanaTimezone})" : string.Empty;
+            string ipPart = !string.IsNullOrWhiteSpace(exitIp) ? $" • IP {exitIp}" : string.Empty;
+            VpsBridgeHeroSubtitle.Text = $"127.0.0.1:{port}{ipPart}{geoPart}";
+
+            ToggleVpsBridgeRunButton.Content = "Отключить";
+            ToggleVpsBridgeRunButton.Style = FindResource("DangerButton") as Style;
         }
         else if (cfg.VpsBridgeEnabled)
         {
             VpsBridgeStatusBadge.Background = BrushAmberBg;
             VpsBridgeStatusBadge.BorderBrush = BrushAmberBorder;
             VpsBridgeStatusText.Foreground = BrushAmberText;
-            VpsBridgeStatusText.Text = cfg.VpsBridgeProfiles.Count == 0 ? "Нет конфига" : "Остановлен (проверка)";
-            ToggleVpsBridgeRunButton.Content = "Запустить мост";
+            VpsBridgeStatusText.Text = activeProfile is null ? "Нет конфига" : "Отключён";
+
+            VpsBridgeHeroDot.Fill = BrushAmberDot;
+            VpsBridgeHeroSubtitle.Text = activeProfile is not null
+                ? $"{activeProfile.EndpointSummary} • нажмите «Подключить»"
+                : "Добавьте .conf или ключ ниже";
+
+            ToggleVpsBridgeRunButton.Content = "Подключить";
+            ToggleVpsBridgeRunButton.Style = FindResource("PrimaryButton") as Style;
         }
         else
         {
@@ -2854,20 +2902,21 @@ public partial class MainWindow : Window
             VpsBridgeStatusBadge.BorderBrush = BrushSlateBorder;
             VpsBridgeStatusText.Foreground = BrushMutedText;
             VpsBridgeStatusText.Text = "Мост выкл";
-            ToggleVpsBridgeRunButton.Content = "Запустить мост";
+
+            VpsBridgeHeroDot.Fill = BrushSlateDot;
+            VpsBridgeHeroSubtitle.Text = activeProfile is not null
+                ? activeProfile.EndpointSummary
+                : "Добавьте .conf (AmneziaWG) или ссылку ниже";
+
+            ToggleVpsBridgeRunButton.Content = "Подключить";
+            ToggleVpsBridgeRunButton.Style = FindResource("PrimaryButton") as Style;
         }
 
         string enginesDir = BridgeEngineDownloader.GetEnginesDirectory();
         bool hasAwg = File.Exists(BridgeEngineDownloader.GetAwgWireproxyPath());
         bool hasSing = File.Exists(BridgeEngineDownloader.GetSingBoxPath());
-        BridgeEnginesStatusText.Text =
-            $"Ядра в {enginesDir}: awg-wireproxy {(hasAwg ? "готов" : "не скачан")} • sing-box {(hasSing ? "готов" : "не скачан")}";
-
-        string? selectedId = cfg.ActiveVpsBridgeProfileId;
-        if (string.IsNullOrWhiteSpace(selectedId) && cfg.VpsBridgeProfiles.Count > 0)
-        {
-            selectedId = cfg.VpsBridgeProfiles[0].Id;
-        }
+        DownloadBridgeEnginesButton.Content = $"Ядра: AWG {(hasAwg ? "✓" : "—")} • sing-box {(hasSing ? "✓" : "—")}";
+        DownloadBridgeEnginesButton.ToolTip = $"Папка ядер: {enginesDir} (нажмите, чтобы скачать недостающие)";
 
         VpsBridgeProfilesList.ItemsSource = cfg.VpsBridgeProfiles.Select(p =>
         {
@@ -2884,12 +2933,68 @@ public partial class MainWindow : Window
             };
         }).ToList();
 
-        BridgeAppsWrapControl.ItemsSource = cfg.GuardedApps.Select(a => new BridgeAppRouteRow
+        List<GuardedApp> routedApps = cfg.BridgeApplyToAllApps
+            ? cfg.GuardedApps
+            : cfg.GuardedApps.Where(a => a.UseVpsBridge).ToList();
+
+        if (cfg.GuardedApps.Count == 0)
         {
-            AppId = a.Id,
+            BridgeAppsSummaryText.Text = "Нет добавленных программ во вкладке «Защита и приложения»";
+        }
+        else if (cfg.BridgeApplyToAllApps)
+        {
+            BridgeAppsSummaryText.Text = $"Выбраны все приложения ({cfg.GuardedApps.Count}) — новые тоже идут через мост";
+        }
+        else
+        {
+            BridgeAppsSummaryText.Text = $"Выбрано {routedApps.Count} из {cfg.GuardedApps.Count} • остальные работают через системный VPN";
+        }
+
+        BridgeAppsIconStrip.ItemsSource = routedApps.Take(6).Select(a => new BridgeAppIconItem
+        {
             DisplayName = a.DisplayName,
-            UseVpsBridge = a.UseVpsBridge
+            IconSource = AppIconExtractor.GetIcon(a)
         }).ToList();
+
+        int extraCount = Math.Max(0, routedApps.Count - 6);
+        if (extraCount > 0)
+        {
+            BridgeAppsMoreBadge.Visibility = Visibility.Visible;
+            BridgeAppsMoreText.Text = $"+{extraCount}";
+        }
+        else
+        {
+            BridgeAppsMoreBadge.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void ShowVpsBridgeBanner(string text, bool isError = false, bool isSuccess = false)
+    {
+        VpsBridgeFeedbackBanner.Visibility = Visibility.Visible;
+        VpsBridgeFeedbackText.Text = text;
+        if (isError)
+        {
+            VpsBridgeFeedbackBanner.Background = BrushRedBg;
+            VpsBridgeFeedbackBanner.BorderBrush = BrushRedBorder;
+            VpsBridgeFeedbackText.Foreground = BrushRedText;
+        }
+        else if (isSuccess)
+        {
+            VpsBridgeFeedbackBanner.Background = BrushGreenBg;
+            VpsBridgeFeedbackBanner.BorderBrush = BrushGreenBorder;
+            VpsBridgeFeedbackText.Foreground = BrushGreenText;
+        }
+        else
+        {
+            VpsBridgeFeedbackBanner.Background = BrushSlateBg;
+            VpsBridgeFeedbackBanner.BorderBrush = BrushSlateBorder;
+            VpsBridgeFeedbackText.Foreground = BrushSlateText;
+        }
+    }
+
+    private void HideVpsBridgeBanner()
+    {
+        VpsBridgeFeedbackBanner.Visibility = Visibility.Collapsed;
     }
 
     private async void VpsBridgeEnabledCheck_Click(object sender, RoutedEventArgs e)
@@ -2908,6 +3013,7 @@ public partial class MainWindow : Window
         if (!enable)
         {
             _daemon.BridgeManager.Stop();
+            HideVpsBridgeBanner();
         }
         else
         {
@@ -2915,7 +3021,8 @@ public partial class MainWindow : Window
                 ?? cfg.VpsBridgeProfiles.FirstOrDefault();
             if (active is not null && !_daemon.BridgeManager.IsRunning)
             {
-                _ = await _daemon.BridgeManager.StartAsync(active);
+                (bool ok, _, string msg) = await _daemon.BridgeManager.StartAsync(active);
+                ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok);
             }
         }
 
@@ -2936,7 +3043,48 @@ public partial class MainWindow : Window
         {
             cfg.ActiveVpsBridgeProfileId = dlg.CreatedProfile.Id;
         }
+
         await _daemon.ApplyConfigAsync(cfg);
+        ShowVpsBridgeBanner($"Конфиг «{dlg.CreatedProfile.Name}» сохранён.", isSuccess: true);
+        RefreshAll();
+    }
+
+    private async void EditVpsBridgeProfile_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string id)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        int idx = cfg.VpsBridgeProfiles.FindIndex(p => string.Equals(p.Id, id, StringComparison.Ordinal));
+        if (idx < 0)
+        {
+            return;
+        }
+
+        VpsBridgeProfile existing = cfg.VpsBridgeProfiles[idx];
+        AddVpsConfigDialog dlg = new(existing) { Owner = this };
+        if (dlg.ShowDialog() != true || dlg.CreatedProfile is null)
+        {
+            return;
+        }
+
+        cfg.VpsBridgeProfiles[idx] = dlg.CreatedProfile;
+        await _daemon.ApplyConfigAsync(cfg);
+
+        bool wasActiveRunning = _daemon.BridgeManager.IsRunning &&
+            string.Equals(_daemon.BridgeManager.ActiveProfileId, id, StringComparison.Ordinal);
+        if (wasActiveRunning)
+        {
+            (bool ok, _, string msg) = await _daemon.BridgeManager.StartAsync(dlg.CreatedProfile);
+            ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok);
+        }
+        else
+        {
+            ShowVpsBridgeBanner($"Конфиг «{dlg.CreatedProfile.Name}» обновлён.", isSuccess: true);
+        }
+
         RefreshAll();
     }
 
@@ -2960,10 +3108,11 @@ public partial class MainWindow : Window
         if (_daemon.BridgeManager.IsRunning || cfg.VpsBridgeEnabled)
         {
             (bool ok, _, string msg) = await _daemon.BridgeManager.StartAsync(chosen);
-            if (!ok)
-            {
-                System.Windows.MessageBox.Show(this, msg, "IpGuard — Мост VPS", MessageBoxButton.OK, MessageBoxImage.Warning);
-            }
+            ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok);
+        }
+        else
+        {
+            HideVpsBridgeBanner();
         }
 
         RefreshAll();
@@ -2993,6 +3142,7 @@ public partial class MainWindow : Window
         }
 
         await _daemon.ApplyConfigAsync(cfg);
+        HideVpsBridgeBanner();
         RefreshAll();
     }
 
@@ -3001,6 +3151,7 @@ public partial class MainWindow : Window
         if (_daemon.BridgeManager.IsRunning)
         {
             _daemon.BridgeManager.Stop();
+            ShowVpsBridgeBanner("Локальный мост VPS остановлен.");
             RefreshAll();
             return;
         }
@@ -3011,18 +3162,22 @@ public partial class MainWindow : Window
 
         if (active is null)
         {
-            System.Windows.MessageBox.Show(this, "Сначала добавьте конфиг AmneziaWG (.conf / vpn://), VLESS, SSH или прокси.", "IpGuard", MessageBoxButton.OK, MessageBoxImage.Information);
+            ShowVpsBridgeBanner("Сначала добавьте конфиг AmneziaWG (.conf / vpn://), VLESS, SSH или прокси.", isError: true);
             return;
         }
 
         ToggleVpsBridgeRunButton.IsEnabled = false;
+        ShowVpsBridgeBanner($"Подключаю «{active.Name}» ({VpsConfigParser.GetKindBadgeLabel(active.Kind)})...");
         try
         {
             (bool ok, _, string msg) = await _daemon.BridgeManager.StartAsync(active);
-            if (!ok)
+            if (ok && !cfg.VpsBridgeEnabled)
             {
-                System.Windows.MessageBox.Show(this, msg, "IpGuard — Запуск моста", MessageBoxButton.OK, MessageBoxImage.Warning);
+                cfg.VpsBridgeEnabled = true;
+                await _daemon.ApplyConfigAsync(cfg);
             }
+
+            ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok);
         }
         finally
         {
@@ -3034,6 +3189,7 @@ public partial class MainWindow : Window
     private async void CheckVpsBridgeIp_Click(object sender, RoutedEventArgs e)
     {
         CheckVpsBridgeIpButton.IsEnabled = false;
+        ShowVpsBridgeBanner("Проверяю внешний IP через локальный мост...");
         try
         {
             IpCheckResult res = await _daemon.BridgeManager.CheckBridgeExternalIpAsync();
@@ -3043,10 +3199,11 @@ public partial class MainWindow : Window
             {
                 geo = await GeoIpLookup.LookupAsync(res.DetectedIp, CancellationToken.None, proxyUrl);
             }
+
             string text = res.Success
                 ? $"Внешний IP через мост: {res.DetectedIp}" + (geo is not null ? $" ({geo.CountryCode}, {geo.CountryName}, TZ: {geo.IanaTimezone})" : string.Empty)
                 : $"Проверка моста не удалась: {res.ErrorMessage}";
-            System.Windows.MessageBox.Show(this, text, "IpGuard — Проверка IP моста", MessageBoxButton.OK, res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            ShowVpsBridgeBanner(text, isError: !res.Success, isSuccess: res.Success);
         }
         finally
         {
@@ -3058,13 +3215,13 @@ public partial class MainWindow : Window
     private async void DownloadBridgeEngines_Click(object sender, RoutedEventArgs e)
     {
         DownloadBridgeEnginesButton.IsEnabled = false;
-        BridgeEnginesStatusText.Text = "Скачивание awg-wireproxy и sing-box...";
+        ShowVpsBridgeBanner("Скачивание awg-wireproxy и sing-box с GitHub (с проверкой SHA-256)...");
         try
         {
             (bool awgOk, _, string awgMsg) = await BridgeEngineDownloader.EnsureAwgWireproxyAsync();
             (bool singOk, _, string singMsg) = await BridgeEngineDownloader.EnsureSingBoxAsync();
-            string summary = $"awg-wireproxy: {(awgOk ? "OK" : awgMsg)}\nsing-box: {(singOk ? "OK" : singMsg)}";
-            System.Windows.MessageBox.Show(this, summary, "IpGuard — Ядра моста", MessageBoxButton.OK, awgOk && singOk ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            string summary = $"Ядра ({BridgeEngineDownloader.GetEnginesDirectory()}): awg-wireproxy {(awgOk ? "OK" : awgMsg)} | sing-box {(singOk ? "OK" : singMsg)}";
+            ShowVpsBridgeBanner(summary, isError: !(awgOk && singOk), isSuccess: awgOk && singOk);
         }
         finally
         {
@@ -3073,29 +3230,32 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void AppUseBridgeToggle_Click(object sender, RoutedEventArgs e)
+    private async void ConfigureBridgeApps_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not System.Windows.Controls.CheckBox cb || cb.Tag is not string appId)
-        {
-            return;
-        }
-
         GuardConfig cfg = _daemon.ConfigSnapshot;
-        GuardedApp? app = cfg.GuardedApps.FirstOrDefault(a => string.Equals(a.Id, appId, StringComparison.Ordinal));
-        if (app is null)
+        if (cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange("Настройка приложений для локального моста VPS"))
         {
             return;
         }
 
-        bool desired = cb.IsChecked == true;
-        if (cfg.ProtectionEnabled && !EnsureAuthorizedForSensitiveChange($"Изменение маршрута для {app.DisplayName} (Мост VPS / Системный VPN)"))
+        BridgeAppsDialog dlg = new(cfg.GuardedApps, cfg.BridgeApplyToAllApps) { Owner = this };
+        if (dlg.ShowDialog() != true)
         {
-            cb.IsChecked = app.UseVpsBridge;
             return;
         }
 
-        app.UseVpsBridge = desired;
+        cfg.BridgeApplyToAllApps = dlg.ApplyToAllApps;
+        foreach (GuardedApp app in cfg.GuardedApps)
+        {
+            app.UseVpsBridge = dlg.SelectedAppIds.Contains(app.Id);
+        }
+
         await _daemon.ApplyConfigAsync(cfg);
+        ShowVpsBridgeBanner(
+            cfg.BridgeApplyToAllApps
+                ? $"Через мост идут все приложения ({cfg.GuardedApps.Count})."
+                : $"Выбрано приложений для моста: {dlg.SelectedAppIds.Count} из {cfg.GuardedApps.Count}.",
+            isSuccess: true);
         RefreshAll();
     }
 }
