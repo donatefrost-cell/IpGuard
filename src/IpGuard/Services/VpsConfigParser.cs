@@ -245,11 +245,55 @@ public static class VpsConfigParser
         return root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
     }
 
+    public static IReadOnlyList<string> SanitizeBypassProcessNames(IEnumerable<string>? rawNames)
+    {
+        if (rawNames is null)
+        {
+            return [];
+        }
+
+        List<string> result = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string? raw in rawNames)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            string trimmed = raw.Trim().Trim('"');
+            if (trimmed.Any(char.IsControl))
+            {
+                continue;
+            }
+
+            string fileName = Path.GetFileName(trimmed);
+            if (string.IsNullOrWhiteSpace(fileName) || fileName is "." or "..")
+            {
+                continue;
+            }
+
+            if (!fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                fileName += ".exe";
+            }
+
+            if (seen.Add(fileName))
+            {
+                result.Add(fileName);
+            }
+        }
+
+        return result;
+    }
+
     public static string BuildSingBoxWholeDeviceTunConfigJson(
         string upstreamOutboundJson,
         int? mixedListenPort,
         string? bypassEndpointHost,
-        bool upstreamTcpOnly)
+        bool upstreamTcpOnly,
+        IEnumerable<string>? bypassProcessNames = null,
+        bool stealthAdapter = true)
     {
         JsonNode outboundNode = JsonNode.Parse(upstreamOutboundJson)
             ?? throw new InvalidOperationException("Некорректный JSON outbound для sing-box.");
@@ -267,16 +311,36 @@ public static class VpsConfigParser
             });
         }
 
-        inbounds.Add(new JsonObject
+        JsonObject tunInbound = new()
         {
             ["type"] = "tun",
             ["tag"] = "tun-in",
-            ["interface_name"] = "IpGuardTun",
+            ["interface_name"] = stealthAdapter ? "LocalNet" : "IpGuardTun",
             ["address"] = new JsonArray("198.18.0.1/30"),
             ["auto_route"] = true,
             ["strict_route"] = true,
             ["stack"] = "mixed"
-        });
+        };
+        if (stealthAdapter)
+        {
+            tunInbound["mtu"] = 1500;
+        }
+
+        inbounds.Add(tunInbound);
+
+        JsonArray directProcessesRoute = new() { "awg-wireproxy.exe", "ssh.exe" };
+        JsonArray directProcessesDns = new() { "awg-wireproxy.exe", "ssh.exe" };
+        foreach (string proc in SanitizeBypassProcessNames(bypassProcessNames))
+        {
+            if (string.Equals(proc, "awg-wireproxy.exe", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(proc, "ssh.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            directProcessesRoute.Add(proc);
+            directProcessesDns.Add(proc);
+        }
 
         JsonArray routeRules = new()
         {
@@ -285,7 +349,7 @@ public static class VpsConfigParser
             new JsonObject { ["ip_is_private"] = true, ["outbound"] = "direct" },
             new JsonObject
             {
-                ["process_name"] = new JsonArray("awg-wireproxy.exe", "ssh.exe"),
+                ["process_name"] = directProcessesRoute,
                 ["outbound"] = "direct"
             }
         };
@@ -340,7 +404,7 @@ public static class VpsConfigParser
                 {
                     new JsonObject
                     {
-                        ["process_name"] = new JsonArray("awg-wireproxy.exe", "ssh.exe"),
+                        ["process_name"] = directProcessesDns,
                         ["server"] = "dns-local"
                     }
                 },

@@ -293,6 +293,118 @@ public sealed class ExtrasToolsTests : IDisposable
         Assert.Contains("SHA256SUMS.txt", msgEvilSha);
     }
 
+    [Fact]
+    public void ClaudeCodeStealthService_ApplyInspectRemove_PreservesUserKeysAndCreatesBackup()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string fakeProfile = Path.Combine(_tempDir, "UserProfileStealth");
+        string claudeDir = Path.Combine(fakeProfile, ".claude");
+        string backupRoot = Path.Combine(_tempDir, "StealthBackups");
+        Directory.CreateDirectory(claudeDir);
+
+        string settingsPath = Path.Combine(claudeDir, "settings.json");
+        File.WriteAllText(settingsPath, """
+            {
+              "permissions": { "allow": ["Read"] },
+              "env": { "MY_CUSTOM_KEY": "keep-me", "HTTPS_PROXY": "http://stale:9999" }
+            }
+            """);
+
+        ClaudeCodeStealthStatus initial = ClaudeCodeStealthService.InspectStatus(fakeProfile);
+        Assert.False(initial.IsApplied);
+
+        // Apply stealth without proxy (TUN mode) -> scrubs stale HTTPS_PROXY while keeping MY_CUSTOM_KEY and permissions
+        ClaudeCodeStealthResult applied = ClaudeCodeStealthService.ApplyStealthProfile(
+            "Europe/Amsterdam",
+            bridgeProxyUrl: null,
+            userProfileOverride: fakeProfile,
+            customBackupRoot: backupRoot);
+
+        Assert.True(applied.Ok, applied.Message);
+        Assert.NotNull(applied.BackupPath);
+        Assert.True(File.Exists(applied.BackupPath!));
+
+        ClaudeCodeStealthStatus after = ClaudeCodeStealthService.InspectStatus(fakeProfile);
+        Assert.True(after.IsApplied);
+        Assert.Equal("Europe/Amsterdam", after.ConfiguredTimezone);
+        Assert.False(after.HasProxyConfigured);
+
+        string updatedJson = File.ReadAllText(settingsPath);
+        Assert.Contains("MY_CUSTOM_KEY", updatedJson, StringComparison.Ordinal);
+        Assert.Contains("permissions", updatedJson, StringComparison.Ordinal);
+        Assert.Contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", updatedJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("stale:9999", updatedJson, StringComparison.Ordinal);
+
+        // Remove stealth -> preserves MY_CUSTOM_KEY & permissions, removes managed keys
+        ClaudeCodeStealthResult removed = ClaudeCodeStealthService.RemoveStealthProfile(fakeProfile, backupRoot);
+        Assert.True(removed.Ok, removed.Message);
+        Assert.False(ClaudeCodeStealthService.InspectStatus(fakeProfile).IsApplied);
+        string cleanedJson = File.ReadAllText(settingsPath);
+        Assert.Contains("MY_CUSTOM_KEY", cleanedJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", cleanedJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DeviceResetService_ResetClaudeCode_ClearsTelemetryAndPreservesProjectsAndMcp()
+    {
+        Directory.CreateDirectory(_tempDir);
+        string fakeProfile = Path.Combine(_tempDir, "UserProfileReset");
+        string statsigDir = Path.Combine(fakeProfile, ".claude", "statsig");
+        string backupRoot = Path.Combine(_tempDir, "CodeResetBackups");
+        Directory.CreateDirectory(statsigDir);
+        File.WriteAllText(Path.Combine(statsigDir, "gate.json"), "{}");
+
+        string claudeJson = Path.Combine(fakeProfile, ".claude.json");
+        File.WriteAllText(claudeJson, """
+            {
+              "userID": "old-device-id-123",
+              "anonymousId": "anon-456",
+              "cachedStatsigGates": { "flag": true },
+              "numStartups": 42,
+              "projects": { "C:/work": { "allowedTools": [] } },
+              "mcpServers": { "my-mcp": { "command": "node" } }
+            }
+            """);
+
+        DeviceResetResult res = DeviceResetService.ResetClaudeCode(fakeProfile, backupRoot);
+        Assert.True(res.Ok, res.Message);
+        Assert.True(res.RemovedEntriesCount >= 4);
+        Assert.False(Directory.Exists(statsigDir));
+        Assert.NotNull(res.BackupPath);
+        Assert.True(File.Exists(Path.Combine(res.BackupPath!, ".claude.json")));
+
+        string after = File.ReadAllText(claudeJson);
+        Assert.DoesNotContain("old-device-id-123", after, StringComparison.Ordinal);
+        Assert.DoesNotContain("anonymousId", after, StringComparison.Ordinal);
+        Assert.DoesNotContain("cachedStatsigGates", after, StringComparison.Ordinal);
+        Assert.Contains("projects", after, StringComparison.Ordinal);
+        Assert.Contains("mcpServers", after, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ProcessLauncher_ApplyEnvironmentOptions_AppliesTelemetryOptOutAndScrubsProxyInTunMode()
+    {
+        Dictionary<string, string?> env = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["HTTP_PROXY"] = "http://127.0.0.1:59999",
+            ["HTTPS_PROXY"] = "http://127.0.0.1:59999",
+            ["KEEP_OTHER"] = "value"
+        };
+
+        ProcessLauncher.ApplyEnvironmentOptions(
+            env,
+            "Claude.exe",
+            new LaunchEnvironmentOptions("Europe/Amsterdam", MaskLocaleAndWebRtc: true, ProxyServerUrl: null));
+
+        Assert.Equal("1", env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]);
+        Assert.Equal("1", env["DISABLE_TELEMETRY"]);
+        Assert.Equal("en_US.UTF-8", env["LANG"]);
+        Assert.Equal("Europe/Amsterdam", env["TZ"]);
+        Assert.Equal("value", env["KEEP_OTHER"]);
+        Assert.False(env.ContainsKey("HTTP_PROXY"));
+        Assert.False(env.ContainsKey("HTTPS_PROXY"));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempDir))

@@ -66,6 +66,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
     public string? ActiveProfileName { get; private set; }
     public string? ActiveEndpointHost { get; private set; }
     public VpsBridgeKind? ActiveKind { get; private set; }
+    public string ActiveTunInterfaceName { get; private set; } = "LocalNet";
     public string? LastTunError { get; private set; }
     public string? LastBridgeExitIp { get; private set; }
     public VpnGeoProfile? LastBridgeGeo { get; private set; }
@@ -321,18 +322,29 @@ public sealed class LocalVpsBridgeManager : IDisposable
         return IpCheckResult.Fail($"Нет выхода через мост ({lastErr ?? "таймаут"}).", endpoint: null, latencyMs: sw.ElapsedMilliseconds);
     }
 
-    public async Task<(bool Ok, string Message)> SetWholeDeviceTunAsync(bool enable, CancellationToken ct = default)
+    public async Task<(bool Ok, string Message)> SetWholeDeviceTunAsync(
+        bool enable,
+        IEnumerable<string>? bypassProcessNames = null,
+        bool stealthAdapter = true,
+        bool restartIfActive = false,
+        CancellationToken ct = default)
     {
         if (!enable)
         {
             bool wasActive = StopTunProcessInternal();
             StateChanged?.Invoke();
-            return (true, wasActive ? "TUN-адаптер IpGuardTun остановлен." : "TUN-адаптер уже выключен.");
+            return (true, wasActive ? $"TUN-адаптер {ActiveTunInterfaceName} остановлен." : "TUN-адаптер уже выключен.");
         }
 
+        string ifaceName = stealthAdapter ? "LocalNet" : "IpGuardTun";
         if (IsTunActive)
         {
-            return (true, "TUN-режим IpGuardTun уже активен.");
+            if (!restartIfActive)
+            {
+                return (true, $"TUN-режим {ActiveTunInterfaceName} уже активен.");
+            }
+
+            StopTunProcessInternal();
         }
 
         int httpPort;
@@ -407,7 +419,9 @@ public sealed class LocalVpsBridgeManager : IDisposable
             upstreamOutbound.ToJsonString(),
             mixedListenPort: null,
             bypassEndpointHost: bypassIp,
-            upstreamTcpOnly: upstreamTcpOnly);
+            upstreamTcpOnly: upstreamTcpOnly,
+            bypassProcessNames: bypassProcessNames,
+            stealthAdapter: stealthAdapter);
 
         StopTunProcessInternal();
         string tunDir = Path.Combine(GetBridgeRunRoot(), "tun-" + Guid.NewGuid().ToString("N"));
@@ -419,12 +433,12 @@ public sealed class LocalVpsBridgeManager : IDisposable
         try
         {
             proc = SpawnEngineProcess(sbExe, ["run", "-c", tunConfPath], enginesDir, out List<string> errors);
-            bool alive = await WaitForTunInterfaceAsync(proc, TimeSpan.FromSeconds(4), ct).ConfigureAwait(false);
+            bool alive = await WaitForTunInterfaceAsync(proc, ifaceName, TimeSpan.FromSeconds(4), ct).ConfigureAwait(false);
             if (!alive || SafeHasExited(proc))
             {
                 SafeKillProcess(proc);
                 TryDeleteDirectory(tunDir);
-                string err = FormatStartFailure("Не удалось поднять TUN-интерфейс IpGuardTun.", errors);
+                string err = FormatStartFailure($"Не удалось поднять TUN-интерфейс {ifaceName}.", errors);
                 LastTunError = err;
                 return (false, err);
             }
@@ -442,12 +456,13 @@ public sealed class LocalVpsBridgeManager : IDisposable
                 _tunProcess = proc;
                 _tunRunDir = tunDir;
                 _isTunActive = true;
+                ActiveTunInterfaceName = ifaceName;
                 LastTunError = null;
             }
 
             AttachTunExitWatcher(proc);
             StateChanged?.Invoke();
-            return (true, "Весь трафик устройства направлен через TUN IpGuardTun (без утечек).");
+            return (true, $"Весь трафик устройства направлен через TUN {ifaceName} (без утечек).");
         }
         catch (Exception ex)
         {
@@ -1153,7 +1168,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
         }
     }
 
-    private static async Task<bool> WaitForTunInterfaceAsync(Process proc, TimeSpan timeout, CancellationToken ct)
+    private static async Task<bool> WaitForTunInterfaceAsync(Process proc, string interfaceName, TimeSpan timeout, CancellationToken ct)
     {
         DateTime deadline = DateTime.UtcNow + timeout;
         while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
@@ -1166,7 +1181,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
             try
             {
                 bool found = NetworkInterface.GetAllNetworkInterfaces().Any(n =>
-                    string.Equals(n.Name, "IpGuardTun", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(n.Name, interfaceName, StringComparison.OrdinalIgnoreCase) &&
                     n.OperationalStatus == OperationalStatus.Up);
                 if (found)
                 {

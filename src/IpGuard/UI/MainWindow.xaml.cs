@@ -2849,6 +2849,64 @@ public partial class MainWindow : Window
         DeviceResetStatusText.Text = result.Message;
     }
 
+    private void ResetClaudeCode_Click(object sender, RoutedEventArgs e)
+    {
+        if (_daemon.ConfigSnapshot.ProtectionEnabled &&
+            !EnsureAuthorizedForSensitiveChange("Сброс Device ID и телеметрии Claude Code (~/.claude.json)."))
+        {
+            return;
+        }
+
+        MessageBoxResult confirm = System.Windows.MessageBox.Show(
+            this,
+            "Создать резервную копию и очистить следы устройства/телеметрии Claude Code (userID, anonymousId, statsig)?\n\nВаши проекты, история чатов и MCP-серверы останутся нетронутыми.",
+            "IpGuard — Как новый ПК (Claude Code)",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+        if (confirm != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        DeviceResetResult result = DeviceResetService.ResetClaudeCode();
+        DeviceResetStatusText.Visibility = Visibility.Visible;
+        DeviceResetStatusText.Foreground = result.Ok ? BrushGreenText : BrushAmberText;
+        DeviceResetStatusText.Text = result.Message;
+    }
+
+    private void ApplyClaudeCodeStealth_Click(object sender, RoutedEventArgs e)
+    {
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        string? activeTz = _daemon.BridgeManager.IsRunning && _daemon.BridgeManager.LastBridgeGeo is { } bridgeGeo
+            ? bridgeGeo.IanaTimezone
+            : _daemon.GetEffectiveTargetTimezone();
+
+        string? proxyUrl = _daemon.BridgeManager.IsRunning && !cfg.BridgeWholeDeviceMode
+            ? _daemon.BridgeManager.LocalHttpProxyUrl
+            : null;
+
+        ClaudeCodeStealthResult result = ClaudeCodeStealthService.ApplyStealthProfile(activeTz, proxyUrl);
+        DeviceResetStatusText.Visibility = Visibility.Visible;
+        DeviceResetStatusText.Foreground = result.Ok ? BrushGreenText : BrushAmberText;
+        DeviceResetStatusText.Text = result.Message;
+        RefreshExtrasBridgeSection(_daemon.ConfigSnapshot);
+    }
+
+    private void RemoveClaudeCodeStealth_Click(object sender, RoutedEventArgs e)
+    {
+        if (_daemon.ConfigSnapshot.ProtectionEnabled &&
+            !EnsureAuthorizedForSensitiveChange("Снятие стелс-профиля Claude Code."))
+        {
+            return;
+        }
+
+        ClaudeCodeStealthResult result = ClaudeCodeStealthService.RemoveStealthProfile();
+        DeviceResetStatusText.Visibility = Visibility.Visible;
+        DeviceResetStatusText.Foreground = result.Ok ? BrushGreenText : BrushAmberText;
+        DeviceResetStatusText.Text = result.Message;
+        RefreshExtrasBridgeSection(_daemon.ConfigSnapshot);
+    }
+
     private void ScanLocalTraces_Click(object sender, RoutedEventArgs e)
     {
         _extrasLocalTraceScanMode = true;
@@ -2931,6 +2989,12 @@ public partial class MainWindow : Window
     {
         VpsBridgeEnabledCheck.IsChecked = cfg.VpsBridgeEnabled;
         BridgeWholeDeviceCheck.IsChecked = cfg.BridgeWholeDeviceMode;
+        BridgeStealthTunCheck.IsChecked = cfg.BridgeStealthTunMode;
+        ConfigureTunBypassButton.Content = $"Без VPN ({cfg.BridgeTunBypassExes.Count})...";
+
+        ClaudeCodeStealthStatus stealthStatus = ClaudeCodeStealthService.InspectStatus();
+        ClaudeCodeStealthStatusText.Text = stealthStatus.Summary;
+        ClaudeCodeStealthStatusText.Foreground = stealthStatus.IsApplied ? BrushGreenText : BrushMutedText;
 
         string? selectedId = cfg.ActiveVpsBridgeProfileId;
         if (string.IsNullOrWhiteSpace(selectedId) && cfg.VpsBridgeProfiles.Count > 0)
@@ -2970,7 +3034,7 @@ public partial class MainWindow : Window
 
             VpsBridgeHeroDot.Fill = BrushGreenDot;
             int socksPort = _daemon.BridgeManager.SocksListenPort;
-            string tunPart = tunActive ? "TUN IpGuardTun • " : string.Empty;
+            string tunPart = tunActive ? $"TUN {_daemon.BridgeManager.ActiveTunInterfaceName} • " : string.Empty;
             string socksPart = socksPort > 0 ? $" (SOCKS5 :{socksPort})" : string.Empty;
             string geoPart = bridgeGeo is not null ? $" • {bridgeGeo.CountryCode} ({bridgeGeo.IanaTimezone})" : string.Empty;
             string ipPart = !string.IsNullOrWhiteSpace(exitIp) ? $" • IP {exitIp}" : string.Empty;
@@ -3038,8 +3102,11 @@ public partial class MainWindow : Window
 
         if (cfg.BridgeWholeDeviceMode)
         {
+            string bypassSuffix = cfg.BridgeTunBypassExes.Count > 0
+                ? $" (без VPN: {cfg.BridgeTunBypassExes.Count})"
+                : string.Empty;
             BridgeAppsSummaryText.Text = _daemon.BridgeManager.IsTunActive
-                ? $"TUN IpGuardTun активен — весь ПК (включая {cfg.GuardedApps.Count} защищённых программ) идёт через мост"
+                ? $"TUN {_daemon.BridgeManager.ActiveTunInterfaceName} активен — весь ПК ({cfg.GuardedApps.Count} защищённых){bypassSuffix}"
                 : $"Весь трафик устройства через мост + все программы ({cfg.GuardedApps.Count}) под замком 127.0.0.1";
         }
         else if (cfg.GuardedApps.Count == 0)
@@ -3371,6 +3438,59 @@ public partial class MainWindow : Window
                 ? $"Через мост идут все приложения ({cfg.GuardedApps.Count})."
                 : $"Выбрано приложений для моста: {dlg.SelectedAppIds.Count} из {cfg.GuardedApps.Count}.",
             isSuccess: true);
+        RefreshAll();
+    }
+
+    private async void BridgeStealthTunCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool desired = BridgeStealthTunCheck.IsChecked == true;
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        cfg.BridgeStealthTunMode = desired;
+        await _daemon.ApplyConfigAsync(cfg);
+
+        if (_daemon.BridgeManager.IsTunActive)
+        {
+            ShowVpsBridgeBanner("Применяю режим стелс-адаптера к TUN...");
+            (bool ok, string msg) = await _daemon.ReloadWholeDeviceTunIfActiveAsync();
+            ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok);
+        }
+        else
+        {
+            ShowVpsBridgeBanner(desired
+                ? "Стелс-адаптер TUN включён (имя LocalNet, MTU 1500)."
+                : "Стелс-адаптер TUN выключен (стандартное имя IpGuardTun).",
+                isSuccess: true);
+        }
+
+        RefreshAll();
+    }
+
+    private async void ConfigureTunBypass_Click(object sender, RoutedEventArgs e)
+    {
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        TunBypassAppsDialog dlg = new(cfg.BridgeTunBypassExes, cfg.GuardedApps) { Owner = this };
+        if (dlg.ShowDialog() != true)
+        {
+            return;
+        }
+
+        cfg.BridgeTunBypassExes = dlg.SelectedExeNames.ToList();
+        await _daemon.ApplyConfigAsync(cfg);
+
+        if (_daemon.BridgeManager.IsTunActive)
+        {
+            ShowVpsBridgeBanner("Обновляю исключения TUN...");
+            (bool ok, string msg) = await _daemon.ReloadWholeDeviceTunIfActiveAsync();
+            ShowVpsBridgeBanner(
+                ok ? $"Исключения прямого выхода обновлены ({cfg.BridgeTunBypassExes.Count})." : msg,
+                isError: !ok,
+                isSuccess: ok);
+        }
+        else
+        {
+            ShowVpsBridgeBanner($"Прямой выход без VPN: выбрано программ — {cfg.BridgeTunBypassExes.Count}.", isSuccess: true);
+        }
+
         RefreshAll();
     }
 

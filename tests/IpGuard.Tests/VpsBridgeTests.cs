@@ -553,13 +553,16 @@ public sealed class VpsBridgeTests
             socksOutbound,
             mixedListenPort: null,
             bypassEndpointHost: "203.0.113.10",
-            upstreamTcpOnly: true);
+            upstreamTcpOnly: true,
+            bypassProcessNames: ["steam.exe", @"C:\Apps\browser.exe", "steam"],
+            stealthAdapter: true);
 
         using JsonDocument doc = JsonDocument.Parse(tcpOnlyJson);
         JsonElement root = doc.RootElement;
         JsonElement tun = root.GetProperty("inbounds")[0];
         Assert.Equal("tun", tun.GetProperty("type").GetString());
-        Assert.Equal("IpGuardTun", tun.GetProperty("interface_name").GetString());
+        Assert.Equal("LocalNet", tun.GetProperty("interface_name").GetString());
+        Assert.Equal(1500, tun.GetProperty("mtu").GetInt32());
         Assert.Equal("198.18.0.1/30", tun.GetProperty("address")[0].GetString());
         Assert.True(tun.GetProperty("auto_route").GetBoolean());
         Assert.True(tun.GetProperty("strict_route").GetBoolean());
@@ -568,14 +571,22 @@ public sealed class VpsBridgeTests
         Assert.Contains("\"hijack-dns\"", tcpOnlyJson, StringComparison.Ordinal);
         Assert.Contains("\"203.0.113.10/32\"", tcpOnlyJson, StringComparison.Ordinal);
         Assert.Contains("\"awg-wireproxy.exe\"", tcpOnlyJson, StringComparison.Ordinal);
+        Assert.Contains("\"steam.exe\"", tcpOnlyJson, StringComparison.Ordinal);
+        Assert.Contains("\"browser.exe\"", tcpOnlyJson, StringComparison.Ordinal);
         Assert.DoesNotContain("IpGuard.exe", tcpOnlyJson, StringComparison.Ordinal);
         Assert.Contains("\"action\": \"reject\"", tcpOnlyJson, StringComparison.Ordinal);
+
+        IReadOnlyList<string> sanitizedBypass = VpsConfigParser.SanitizeBypassProcessNames(["steam", @"C:\foo\game.exe", "STEAM.exe", "", @"..\bad\app"]);
+        Assert.Equal(["steam.exe", "game.exe", "app.exe"], sanitizedBypass);
 
         string udpCapableJson = VpsConfigParser.BuildSingBoxWholeDeviceTunConfigJson(
             socksOutbound,
             mixedListenPort: 10808,
             bypassEndpointHost: null,
-            upstreamTcpOnly: false);
+            upstreamTcpOnly: false,
+            bypassProcessNames: null,
+            stealthAdapter: false);
+        Assert.Contains("\"interface_name\": \"IpGuardTun\"", udpCapableJson, StringComparison.Ordinal);
         Assert.DoesNotContain("\"action\": \"reject\"", udpCapableJson, StringComparison.Ordinal);
         Assert.Contains("\"listen_port\": 10808", udpCapableJson, StringComparison.Ordinal);
     }

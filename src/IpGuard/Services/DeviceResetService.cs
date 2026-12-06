@@ -1,3 +1,6 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using IpGuard.Models;
 
 namespace IpGuard.Services;
@@ -206,6 +209,102 @@ public static class DeviceResetService
         return new DeviceResetResult(
             true,
             $"Чистый профиль браузера сброшен «как новый» (удалено элементов: {removed}). Обычный Яндекс Браузер не затронут. Бэкап: {backupDir}",
+            backupDir,
+            removed);
+    }
+
+    private static readonly string[] ClaudeCodeFingerprintKeys =
+    [
+        "userID",
+        "anonymousId",
+        "cachedStatsigGates",
+        "cachedDynamicConfigs",
+        "firstStartTime",
+        "numStartups",
+        "tipsHistory"
+    ];
+
+    public static DeviceResetResult ResetClaudeCode(
+        string? userProfileOverride = null,
+        string? customBackupRoot = null)
+    {
+        string profileDir = !string.IsNullOrWhiteSpace(userProfileOverride)
+            ? userProfileOverride
+            : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrWhiteSpace(profileDir) || !Directory.Exists(profileDir))
+        {
+            return new DeviceResetResult(false, "Папка профиля пользователя не найдена.", null, 0);
+        }
+
+        string claudeJsonPath = Path.Combine(profileDir, ".claude.json");
+        string statsigDir = Path.Combine(profileDir, ".claude", "statsig");
+        bool hasClaudeJson = File.Exists(claudeJsonPath);
+        bool hasStatsig = Directory.Exists(statsigDir);
+        if (!hasClaudeJson && !hasStatsig)
+        {
+            return new DeviceResetResult(
+                true,
+                "Следы телеметрии Claude Code (~/.claude.json / statsig) не найдены.",
+                null,
+                0);
+        }
+
+        string backupRoot = ResolveBackupRoot(customBackupRoot);
+        string backupDir = Path.Combine(backupRoot, $"claude_code_{DateTime.Now:yyyyMMdd_HHmmss}");
+        Directory.CreateDirectory(backupDir);
+
+        int removed = 0;
+        if (hasClaudeJson)
+        {
+            try
+            {
+                File.Copy(claudeJsonPath, Path.Combine(backupDir, ".claude.json"), overwrite: true);
+                string raw = File.ReadAllText(claudeJsonPath, Encoding.UTF8);
+                if (JsonNode.Parse(raw) is JsonObject root)
+                {
+                    foreach (string key in ClaudeCodeFingerprintKeys)
+                    {
+                        if (root.Remove(key))
+                        {
+                            removed++;
+                        }
+                    }
+
+                    string tmp = claudeJsonPath + ".tmp";
+                    string formatted = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+                    File.WriteAllText(tmp, formatted, new UTF8Encoding(false));
+                    File.Move(tmp, claudeJsonPath, overwrite: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                return new DeviceResetResult(
+                    false,
+                    $"Не удалось очистить ~/.claude.json: {ex.Message}. Бэкап: {backupDir}",
+                    backupDir,
+                    removed);
+            }
+        }
+
+        if (hasStatsig)
+        {
+            try
+            {
+                CopyDirectoryRecursive(statsigDir, Path.Combine(backupDir, "statsig"));
+                Directory.Delete(statsigDir, recursive: true);
+                removed++;
+            }
+            catch
+            {
+                // Best-effort statsig cleanup; continue returning reset summary.
+            }
+        }
+
+        return new DeviceResetResult(
+            true,
+            removed > 0
+                ? $"Телеметрия и Device ID Claude Code сброшены (элементов: {removed}; проекты и MCP сохранены). Бэкап: {backupDir}"
+                : $"Следы телеметрии Claude Code уже были чистыми (проекты и MCP сохранены). Бэкап: {backupDir}",
             backupDir,
             removed);
     }

@@ -1611,18 +1611,62 @@
                                        FontSize="11.5"
                                        TextWrapping="Wrap"
                                        Margin="0,2,0,10"/>
-                            <WrapPanel>
+                            <WrapPanel Margin="0,0,0,8">
                                 <Button Content="Сбросить Claude Desktop"
                                         Style="{StaticResource SecondaryButton}"
                                         Padding="12,6"
                                         Margin="0,0,8,4"
                                         Click="ResetClaudeDevice_Click"/>
+                                <Button Content="Сбросить Claude Code"
+                                        Style="{StaticResource SecondaryButton}"
+                                        Padding="12,6"
+                                        Margin="0,0,8,4"
+                                        ToolTip="Очищает userID, anonymousId и кэш Statsig в ~/.claude.json без потери проектов и MCP-серверов"
+                                        Click="ResetClaudeCode_Click"/>
                                 <Button Content="Сбросить чистый профиль Chrome"
                                         Style="{StaticResource SecondaryButton}"
                                         Padding="12,6"
                                         Margin="0,0,0,4"
                                         Click="ResetCleanBrowser_Click"/>
                             </WrapPanel>
+                            <Border Background="#0E111A"
+                                    BorderBrush="#1C2230"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="11,8"
+                                    Margin="0,0,0,4">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                        <TextBlock Text="Стелс-профиль Claude Code (CLI / IDE)"
+                                                   Foreground="{StaticResource TextPrimaryBrush}"
+                                                   FontWeight="SemiBold"
+                                                   FontSize="12"/>
+                                        <TextBlock x:Name="ClaudeCodeStealthStatusText"
+                                                   Text="Прописывает в ~/.claude/settings.json отключение телеметрии, EN-локаль, часовой пояс VPN и убирает следы прокси при TUN"
+                                                   Foreground="{StaticResource TextMutedBrush}"
+                                                   FontSize="11"
+                                                   TextWrapping="Wrap"
+                                                   Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button Content="Применить стелс"
+                                                Style="{StaticResource PrimaryButton}"
+                                                Padding="11,5"
+                                                FontSize="11.5"
+                                                Margin="0,0,6,0"
+                                                Click="ApplyClaudeCodeStealth_Click"/>
+                                        <Button Content="Снять"
+                                                Style="{StaticResource GhostButton}"
+                                                Padding="10,5"
+                                                FontSize="11.5"
+                                                Click="RemoveClaudeCodeStealth_Click"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
                             <TextBlock x:Name="DeviceResetStatusText"
                                        Foreground="{StaticResource TextSecondaryBrush}"
                                        FontSize="11.5"
@@ -1849,8 +1893,14 @@
                             <CheckBox x:Name="BridgeWholeDeviceCheck"
                                       Style="{StaticResource ToggleSwitchCheckBox}"
                                       Content="Весь трафик устройства (TUN VPN для всех программ: Telegram, игры, браузеры — без утечек)"
-                                      Margin="0,0,0,10"
+                                      Margin="0,0,0,8"
                                       Click="BridgeWholeDeviceCheck_Click"/>
+
+                            <CheckBox x:Name="BridgeStealthTunCheck"
+                                      Style="{StaticResource ToggleSwitchCheckBox}"
+                                      Content="Стелс-адаптер TUN (нейтральное имя LocalNet и MTU 1500 — скрывает имя VPN-туннеля)"
+                                      Margin="0,0,0,10"
+                                      Click="BridgeStealthTunCheck_Click"/>
 
                             <!-- Compact App Routing Strip -->
                             <Border Background="#121724"
@@ -1920,6 +1970,14 @@
                                         </StackPanel>
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button x:Name="ConfigureTunBypassButton"
+                                                Content="Без VPN (0)..."
+                                                Style="{StaticResource GhostButton}"
+                                                Padding="10,7"
+                                                FontSize="11.5"
+                                                Margin="0,0,8,0"
+                                                ToolTip="Выбрать игры, банки или сервисы, которые в режиме всего ПК идут напрямую без VPN"
+                                                Click="ConfigureTunBypass_Click"/>
                                         <Button x:Name="ConfigureTelegramProxyButton"
                                                 Content="Подключить Telegram"
                                                 Style="{StaticResource GhostButton}"

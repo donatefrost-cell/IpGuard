@@ -47,6 +47,8 @@ public sealed class GuardConfig
     public bool VpsBridgeEnabled { get; set; }
     public bool BridgeApplyToAllApps { get; set; } = true;
     public bool BridgeWholeDeviceMode { get; set; }
+    public bool BridgeStealthTunMode { get; set; } = true;
+    public List<string> BridgeTunBypassExes { get; set; } = [];
     public bool OwnedManualSystemProxy { get; set; }
     public bool PreviousManualProxyEnabled { get; set; }
     public string? PreviousManualProxyServer { get; set; }

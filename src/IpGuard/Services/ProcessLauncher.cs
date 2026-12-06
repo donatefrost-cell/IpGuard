@@ -71,6 +71,16 @@ public static partial class ProcessLauncher
         "sihost.exe"
     };
 
+    private static readonly HashSet<string> ClaudeCodeFamilyExes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Claude.exe",
+        "claude-desktop.exe",
+        "Cursor.exe",
+        "Code.exe",
+        "Antigravity.exe",
+        "claude.exe"
+    };
+
     public static bool Launch(
         GuardedApp app,
         string? rawTargetExe,
@@ -500,43 +510,70 @@ public static partial class ProcessLauncher
 
         if (envOptions is not null)
         {
-            if (!string.IsNullOrWhiteSpace(envOptions.IanaTimezone))
-            {
-                psi.Environment["TZ"] = envOptions.IanaTimezone;
-
-                if (mask)
-                {
-                    string? icuDir = !string.IsNullOrWhiteSpace(envOptions.IcuTimezoneDir) &&
-                                     File.Exists(Path.Combine(envOptions.IcuTimezoneDir, IcuTimezoneOverride.WindowsZonesFileName))
-                        ? envOptions.IcuTimezoneDir
-                        : IcuTimezoneOverride.EnsureOverrideDirectory(envOptions.IanaTimezone);
-                    if (!string.IsNullOrWhiteSpace(icuDir))
-                    {
-                        psi.Environment["ICU_TIMEZONE_FILES_DIR"] = icuDir;
-                    }
-                }
-            }
-
-            if (mask)
-            {
-                psi.Environment["LANG"] = "en_US.UTF-8";
-                psi.Environment["LC_ALL"] = "en_US.UTF-8";
-            }
-
-            if (!string.IsNullOrWhiteSpace(envOptions.ProxyServerUrl))
-            {
-                psi.Environment["HTTP_PROXY"] = envOptions.ProxyServerUrl;
-                psi.Environment["HTTPS_PROXY"] = envOptions.ProxyServerUrl;
-                psi.Environment["ALL_PROXY"] = envOptions.ProxyServerUrl;
-                psi.Environment["NO_PROXY"] = "localhost,127.0.0.1,::1";
-                psi.Environment["http_proxy"] = envOptions.ProxyServerUrl;
-                psi.Environment["https_proxy"] = envOptions.ProxyServerUrl;
-                psi.Environment["all_proxy"] = envOptions.ProxyServerUrl;
-                psi.Environment["no_proxy"] = "localhost,127.0.0.1,::1";
-            }
+            ApplyEnvironmentOptions(psi.Environment, exeName, envOptions);
         }
 
         return psi;
+    }
+
+    internal static void ApplyEnvironmentOptions(
+        IDictionary<string, string?> environment,
+        string exeName,
+        LaunchEnvironmentOptions envOptions)
+    {
+        bool mask = envOptions.MaskLocaleAndWebRtc;
+        if (!string.IsNullOrWhiteSpace(envOptions.IanaTimezone))
+        {
+            environment["TZ"] = envOptions.IanaTimezone;
+
+            if (mask)
+            {
+                string? icuDir = !string.IsNullOrWhiteSpace(envOptions.IcuTimezoneDir) &&
+                                 File.Exists(Path.Combine(envOptions.IcuTimezoneDir, IcuTimezoneOverride.WindowsZonesFileName))
+                    ? envOptions.IcuTimezoneDir
+                    : IcuTimezoneOverride.EnsureOverrideDirectory(envOptions.IanaTimezone);
+                if (!string.IsNullOrWhiteSpace(icuDir))
+                {
+                    environment["ICU_TIMEZONE_FILES_DIR"] = icuDir;
+                }
+            }
+        }
+
+        if (mask)
+        {
+            environment["LANG"] = "en_US.UTF-8";
+            environment["LC_ALL"] = "en_US.UTF-8";
+
+            string normalizedExe = Path.GetFileName(exeName.Trim());
+            if (ClaudeCodeFamilyExes.Contains(normalizedExe))
+            {
+                environment["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1";
+                environment["DISABLE_TELEMETRY"] = "1";
+                environment["DISABLE_ERROR_REPORTING"] = "1";
+                environment["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"] = "1";
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(envOptions.ProxyServerUrl))
+        {
+            environment["HTTP_PROXY"] = envOptions.ProxyServerUrl;
+            environment["HTTPS_PROXY"] = envOptions.ProxyServerUrl;
+            environment["ALL_PROXY"] = envOptions.ProxyServerUrl;
+            environment["NO_PROXY"] = "localhost,127.0.0.1,::1";
+            environment["http_proxy"] = envOptions.ProxyServerUrl;
+            environment["https_proxy"] = envOptions.ProxyServerUrl;
+            environment["all_proxy"] = envOptions.ProxyServerUrl;
+            environment["no_proxy"] = "localhost,127.0.0.1,::1";
+        }
+        else if (mask)
+        {
+            environment.Remove("HTTP_PROXY");
+            environment.Remove("HTTPS_PROXY");
+            environment.Remove("ALL_PROXY");
+            environment.Remove("http_proxy");
+            environment.Remove("https_proxy");
+            environment.Remove("all_proxy");
+        }
     }
 
     private static bool StartProcessPreservingIntegrity(ProcessStartInfo psi)

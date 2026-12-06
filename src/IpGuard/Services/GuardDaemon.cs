@@ -3748,6 +3748,8 @@ public sealed class GuardDaemon : IDisposable
             VpsBridgeEnabled = src.VpsBridgeEnabled,
             BridgeApplyToAllApps = src.BridgeApplyToAllApps,
             BridgeWholeDeviceMode = src.BridgeWholeDeviceMode,
+            BridgeStealthTunMode = src.BridgeStealthTunMode,
+            BridgeTunBypassExes = [.. src.BridgeTunBypassExes],
             OwnedManualSystemProxy = src.OwnedManualSystemProxy,
             PreviousManualProxyEnabled = src.PreviousManualProxyEnabled,
             PreviousManualProxyServer = src.PreviousManualProxyServer,
@@ -3765,13 +3767,73 @@ public sealed class GuardDaemon : IDisposable
         _bridgeManager.IsRunning &&
         _bridgeManager.IsTunActive;
 
+    private IReadOnlyList<string> GetEffectiveTunBypassExesLocked()
+    {
+        HashSet<string> guardedExes = _config.GuardedApps
+            .Where(a => a.Enabled && !string.IsNullOrWhiteSpace(a.ExeName))
+            .Select(a => Path.GetFileName(a.ExeName.Trim()))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        return VpsConfigParser.SanitizeBypassProcessNames(_config.BridgeTunBypassExes)
+            .Where(exe => !guardedExes.Contains(exe))
+            .ToList();
+    }
+
+    public async Task<(bool Ok, string Message)> ReloadWholeDeviceTunIfActiveAsync(CancellationToken ct = default)
+    {
+        if (!_bridgeManager.IsRunning || !_bridgeManager.IsTunActive)
+        {
+            return (true, "Настройки TUN сохранены и применятся при следующем подключении.");
+        }
+
+        IReadOnlyList<string> bypassExes;
+        bool stealthTun;
+        lock (_stateLock)
+        {
+            bypassExes = GetEffectiveTunBypassExesLocked();
+            stealthTun = _config.BridgeStealthTunMode;
+        }
+
+        _ignoreNetworkTransitionUntilUtc = _utcNow().AddSeconds(5);
+        _switchingWholeDeviceMode = true;
+        try
+        {
+            (bool ok, string msg) = await _bridgeManager.SetWholeDeviceTunAsync(
+                true,
+                bypassExes,
+                stealthTun,
+                restartIfActive: true,
+                ct).ConfigureAwait(false);
+            lock (_stateLock)
+            {
+                _wasWholeDeviceTunActive = _bridgeManager.IsTunActive;
+                SyncRulesLocked(includeAutostartSweep: false);
+            }
+
+            StateChanged?.Invoke();
+            return (ok, msg);
+        }
+        finally
+        {
+            _switchingWholeDeviceMode = false;
+        }
+    }
+
     public async Task<(bool Ok, string? ExitIp, bool TunActive, string Message)> StartBridgeWithModeAsync(
         VpsBridgeProfile profile,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(profile);
 
-        bool wholeDevice = ConfigSnapshot.BridgeWholeDeviceMode;
+        bool wholeDevice;
+        IReadOnlyList<string> bypassExes;
+        bool stealthTun;
+        lock (_stateLock)
+        {
+            wholeDevice = _config.BridgeWholeDeviceMode;
+            bypassExes = GetEffectiveTunBypassExesLocked();
+            stealthTun = _config.BridgeStealthTunMode;
+        }
         _ignoreNetworkTransitionUntilUtc = _utcNow().AddSeconds(5);
         _switchingWholeDeviceMode = true;
         try
@@ -3793,10 +3855,15 @@ public sealed class GuardDaemon : IDisposable
             if (wholeDevice)
             {
                 _ignoreNetworkTransitionUntilUtc = _utcNow().AddSeconds(5);
-                (bool tunOk, string tunMsg) = await _bridgeManager.SetWholeDeviceTunAsync(true, ct).ConfigureAwait(false);
+                (bool tunOk, string tunMsg) = await _bridgeManager.SetWholeDeviceTunAsync(
+                    true,
+                    bypassExes,
+                    stealthTun,
+                    restartIfActive: false,
+                    ct).ConfigureAwait(false);
                 tunActive = tunOk && _bridgeManager.IsTunActive;
                 msg = tunActive
-                    ? $"{msg} • TUN для всего ПК"
+                    ? $"{msg} • TUN для всего ПК ({_bridgeManager.ActiveTunInterfaceName})"
                     : $"{msg} • Прокси всего ПК ({tunMsg})";
             }
 
@@ -3861,7 +3928,7 @@ public sealed class GuardDaemon : IDisposable
                     await Task.Delay(150, ct).ConfigureAwait(false);
                 }
 
-                await _bridgeManager.SetWholeDeviceTunAsync(false, ct).ConfigureAwait(false);
+                await _bridgeManager.SetWholeDeviceTunAsync(false, ct: ct).ConfigureAwait(false);
 
                 lock (_stateLock)
                 {
@@ -3877,12 +3944,16 @@ public sealed class GuardDaemon : IDisposable
             }
 
             bool isRunning;
+            IReadOnlyList<string> bypassExes;
+            bool stealthTun;
             lock (_stateLock)
             {
                 _config.BridgeWholeDeviceMode = true;
                 _config.VpsBridgeEnabled = true;
                 _configStore.Save(_config);
                 isRunning = _bridgeManager.IsRunning;
+                bypassExes = GetEffectiveTunBypassExesLocked();
+                stealthTun = _config.BridgeStealthTunMode;
             }
 
             if (!isRunning)
@@ -3898,7 +3969,12 @@ public sealed class GuardDaemon : IDisposable
             }
 
             _ignoreNetworkTransitionUntilUtc = _utcNow().AddSeconds(5);
-            (bool tunOk, string tunMsg) = await _bridgeManager.SetWholeDeviceTunAsync(true, ct).ConfigureAwait(false);
+            (bool tunOk, string tunMsg) = await _bridgeManager.SetWholeDeviceTunAsync(
+                true,
+                bypassExes,
+                stealthTun,
+                restartIfActive: false,
+                ct).ConfigureAwait(false);
 
             lock (_stateLock)
             {
