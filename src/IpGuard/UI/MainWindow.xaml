@@ -173,6 +173,7 @@
             <StackPanel Orientation="Horizontal">
                 <RadioButton x:Name="TabProtectionRadio"
                              Style="{StaticResource SegmentedTabRadioButton}"
+                             Padding="12,6.5"
                              IsChecked="True"
                              Margin="0,0,4,0"
                              Checked="NavTab_Checked">
@@ -194,6 +195,7 @@
 
                 <RadioButton x:Name="TabVpnIsolationRadio"
                              Style="{StaticResource SegmentedTabRadioButton}"
+                             Padding="12,6.5"
                              Margin="0,0,4,0"
                              Checked="NavTab_Checked">
                     <StackPanel Orientation="Horizontal">
@@ -214,6 +216,8 @@
 
                 <RadioButton x:Name="TabSitesRadio"
                              Style="{StaticResource SegmentedTabRadioButton}"
+                             Padding="12,6.5"
+                             Margin="0,0,4,0"
                              Checked="NavTab_Checked">
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Text="Сайты в браузере" VerticalAlignment="Center"/>
@@ -229,6 +233,13 @@
                                        Foreground="#94A3B8"/>
                         </Border>
                     </StackPanel>
+                </RadioButton>
+
+                <RadioButton x:Name="TabExtrasRadio"
+                             Style="{StaticResource SegmentedTabRadioButton}"
+                             Padding="12,6.5"
+                             Checked="NavTab_Checked">
+                    <TextBlock Text="Доп. функции" VerticalAlignment="Center"/>
                 </RadioButton>
             </StackPanel>
         </Border>
@@ -1449,6 +1460,380 @@
                                                 </StackPanel>
                                             </StackPanel>
                                         </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- Tab 4: Optional Extra Tools (IP Reputation, Updates, Device Reset, Trace Scanner) -->
+        <Grid x:Name="TabExtrasPanel" Grid.Row="3" Visibility="Collapsed" Margin="0,0,0,12">
+            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
+                          Padding="0,0,4,0">
+                <StackPanel>
+                    <!-- Card 1: IP Reputation & GitHub Updates -->
+                    <Border Style="{StaticResource CardBorder}" Padding="16,13" Margin="0,0,0,10">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,12,0" VerticalAlignment="Center">
+                                    <TextBlock Text="Чистота IP (чёрные списки + GeoIP) и обновления"
+                                               FontWeight="SemiBold"
+                                               FontSize="14.5"
+                                               Foreground="{StaticResource TextPrimaryBrush}"/>
+                                    <TextBlock Text="Проверяет текущий VPS IP в 5 DNSBL-базах, сверяет страну по 3 GeoIP-сервисам, ищет утечку IPv6 и проверяет релизы на GitHub."
+                                               Foreground="{StaticResource TextSecondaryBrush}"
+                                               FontSize="11.5"
+                                               TextWrapping="Wrap"
+                                               Margin="0,2,0,0"/>
+                                </StackPanel>
+                                <Border Grid.Column="1"
+                                        Background="#131824"
+                                        BorderBrush="#222A3C"
+                                        BorderThickness="1"
+                                        CornerRadius="7"
+                                        Padding="9,3"
+                                        VerticalAlignment="Top">
+                                    <TextBlock x:Name="AppVersionBadgeText"
+                                               Text="v1.1.1"
+                                               FontFamily="Consolas"
+                                               FontSize="11.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="#94A3B8"/>
+                                </Border>
+                            </Grid>
+
+                            <WrapPanel Margin="0,0,0,8">
+                                <Button x:Name="CheckIpReputationButton"
+                                        Content="Проверить чистоту IP"
+                                        Style="{StaticResource PrimaryButton}"
+                                        Padding="12,6"
+                                        Margin="0,0,8,4"
+                                        Click="CheckIpReputation_Click"/>
+                                <Button x:Name="CheckUpdatesButton"
+                                        Content="Проверить обновления"
+                                        Style="{StaticResource SecondaryButton}"
+                                        Padding="12,6"
+                                        Margin="0,0,8,4"
+                                        Click="CheckUpdates_Click"/>
+                                <Button x:Name="DownloadUpdateButton"
+                                        Content="Скачать обновление в staging"
+                                        Style="{StaticResource GhostButton}"
+                                        Padding="12,6"
+                                        Margin="0,0,0,4"
+                                        Visibility="Collapsed"
+                                        Click="DownloadUpdate_Click"/>
+                            </WrapPanel>
+
+                            <Border x:Name="IpReputationResultBox"
+                                    Background="#0E111A"
+                                    BorderBrush="#1C2230"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="11,8"
+                                    Visibility="Collapsed"
+                                    Margin="0,0,0,6">
+                                <TextBlock x:Name="IpReputationResultText"
+                                           Foreground="{StaticResource TextPrimaryBrush}"
+                                           FontSize="11.5"
+                                           TextWrapping="Wrap"/>
+                            </Border>
+
+                            <TextBlock x:Name="UpdateStatusText"
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="11.5"
+                                       TextWrapping="Wrap"
+                                       Visibility="Collapsed"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Card 2: Reset Like New PC -->
+                    <Border Style="{StaticResource CardBorder}" Padding="16,13" Margin="0,0,0,10">
+                        <StackPanel>
+                            <TextBlock Text="«Как новый ПК» — сброс Device ID, кук и кэша"
+                                       FontWeight="SemiBold"
+                                       FontSize="14.5"
+                                       Foreground="{StaticResource TextPrimaryBrush}"/>
+                            <TextBlock Text="Перед входом в новый аккаунт очищает Device ID, куки и кэш выбранного приложения с автоматической резервной копией. Ваши серверы MCP (claude_desktop_config.json) и обычный Яндекс Браузер сохраняются."
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="11.5"
+                                       TextWrapping="Wrap"
+                                       Margin="0,2,0,10"/>
+                            <WrapPanel>
+                                <Button Content="Сбросить Claude Desktop"
+                                        Style="{StaticResource SecondaryButton}"
+                                        Padding="12,6"
+                                        Margin="0,0,8,4"
+                                        Click="ResetClaudeDevice_Click"/>
+                                <Button Content="Сбросить чистый профиль Chrome"
+                                        Style="{StaticResource SecondaryButton}"
+                                        Padding="12,6"
+                                        Margin="0,0,0,4"
+                                        Click="ResetCleanBrowser_Click"/>
+                            </WrapPanel>
+                            <TextBlock x:Name="DeviceResetStatusText"
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="11.5"
+                                       TextWrapping="Wrap"
+                                       Margin="0,6,0,0"
+                                       Visibility="Collapsed"/>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Card 3: Offline Local Trace Scanner -->
+                    <Border Style="{StaticResource CardBorder}" Padding="16,13" Margin="0,0,0,10">
+                        <StackPanel>
+                            <TextBlock Text="Локальный сканер «Мои следы» (100% оффлайн)"
+                                       FontWeight="SemiBold"
+                                       FontSize="14.5"
+                                       Foreground="{StaticResource TextPrimaryBrush}"/>
+                            <TextBlock Text="Проверяет локальную память Claude Code (CLAUDE.md) или zip-выгрузку чатов на API-ключи, карты, телефоны и упоминания РФ/UTC+3 — ничего в сеть не отправляется."
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="11.5"
+                                       TextWrapping="Wrap"
+                                       Margin="0,2,0,10"/>
+
+                            <WrapPanel Margin="0,0,0,6">
+                                <Button Content="Проверить память Claude Code"
+                                        Style="{StaticResource PrimaryButton}"
+                                        Padding="12,6"
+                                        Margin="0,0,8,4"
+                                        Click="ScanLocalTraces_Click"/>
+                                <Button Content="Проверить выгрузку (.zip)..."
+                                        Style="{StaticResource SecondaryButton}"
+                                        Padding="12,6"
+                                        Margin="0,0,0,4"
+                                        Click="ScanZipTraces_Click"/>
+                            </WrapPanel>
+
+                            <TextBlock x:Name="TracesSummaryText"
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="11.5"
+                                       TextWrapping="Wrap"
+                                       Margin="0,2,0,8"
+                                       Visibility="Collapsed"/>
+
+                            <ItemsControl x:Name="TraceFindingsList">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="#0E111A"
+                                                BorderBrush="#1C2230"
+                                                BorderThickness="1"
+                                                CornerRadius="8"
+                                                Padding="10,7"
+                                                Margin="0,0,0,5">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.Column="0"
+                                                        Background="{Binding CategoryBg}"
+                                                        CornerRadius="6"
+                                                        Padding="7,2"
+                                                        VerticalAlignment="Center"
+                                                        Margin="0,0,10,0">
+                                                    <TextBlock Text="{Binding CategoryLabel}"
+                                                               Foreground="{Binding CategoryFg}"
+                                                               FontSize="10.5"
+                                                               FontWeight="SemiBold"/>
+                                                </Border>
+                                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                    <TextBlock Text="{Binding LocationHeader}"
+                                                               Foreground="{StaticResource TextPrimaryBrush}"
+                                                               FontSize="11.5"
+                                                               FontWeight="SemiBold"
+                                                               TextTrimming="CharacterEllipsis"/>
+                                                    <TextBlock Text="{Binding MaskedPreview}"
+                                                               Foreground="{StaticResource TextMutedBrush}"
+                                                               FontFamily="Consolas"
+                                                               FontSize="11"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               Margin="0,2,0,0"/>
+                                                </StackPanel>
+                                                <Button Grid.Column="2"
+                                                        Content="Убрать строку"
+                                                        Style="{StaticResource DangerButton}"
+                                                        Padding="8,3.5"
+                                                        FontSize="11"
+                                                        Tag="{Binding}"
+                                                        Visibility="{Binding RemoveButtonVisibility}"
+                                                        Click="RemoveTraceLine_Click"/>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Card 4: Universal VPS / AmneziaWG / VLESS Local Bridge -->
+                    <Border Style="{StaticResource CardBorder}" Padding="16,13">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Margin="0,0,12,0" VerticalAlignment="Center">
+                                    <TextBlock Text="Мост на свой VPS / AmneziaWG / VLESS (без общего VPN)"
+                                               FontWeight="SemiBold"
+                                               FontSize="14.5"
+                                               Foreground="{StaticResource TextPrimaryBrush}"/>
+                                    <TextBlock Text="Поднимает локальный мост только на 127.0.0.1 и пускает выбранные программы (Claude, ChatGPT, Cursor) напрямую через ваш конфиг AmneziaWG (.conf / vpn://), VLESS, Hysteria2, SSH или SOCKS5."
+                                               Foreground="{StaticResource TextSecondaryBrush}"
+                                               FontSize="11.5"
+                                               TextWrapping="Wrap"
+                                               Margin="0,2,0,0"/>
+                                </StackPanel>
+                                <Border x:Name="VpsBridgeStatusBadge"
+                                        Grid.Column="1"
+                                        Background="#1C2332"
+                                        BorderBrush="#2A3347"
+                                        BorderThickness="1"
+                                        CornerRadius="7"
+                                        Padding="9,3"
+                                        VerticalAlignment="Top">
+                                    <TextBlock x:Name="VpsBridgeStatusText"
+                                               Text="Мост выкл"
+                                               FontSize="11"
+                                               FontWeight="SemiBold"
+                                               Foreground="#CBD5E1"/>
+                                </Border>
+                            </Grid>
+
+                            <CheckBox x:Name="VpsBridgeEnabledCheck"
+                                      Style="{StaticResource ToggleSwitchCheckBox}"
+                                      Content="Включить локальный мост VPS (127.0.0.1) для отмеченных программ"
+                                      Margin="0,0,0,10"
+                                      Click="VpsBridgeEnabledCheck_Click"/>
+
+                            <WrapPanel Margin="0,0,0,8">
+                                <Button Content="+ Добавить конфиг / ключ"
+                                        Style="{StaticResource PrimaryButton}"
+                                        Padding="12,6"
+                                        Margin="0,0,8,4"
+                                        Click="AddVpsBridgeProfile_Click"/>
+                                <Button x:Name="ToggleVpsBridgeRunButton"
+                                        Content="Запустить мост"
+                                        Style="{StaticResource SecondaryButton}"
+                                        Padding="12,6"
+                                        Margin="0,0,8,4"
+                                        Click="ToggleVpsBridgeRun_Click"/>
+                                <Button x:Name="CheckVpsBridgeIpButton"
+                                        Content="Проверить IP моста"
+                                        Style="{StaticResource GhostButton}"
+                                        Padding="11,6"
+                                        Margin="0,0,8,4"
+                                        Click="CheckVpsBridgeIp_Click"/>
+                                <Button x:Name="DownloadBridgeEnginesButton"
+                                        Content="Скачать ядра (AWG + sing-box)"
+                                        Style="{StaticResource GhostButton}"
+                                        Padding="11,6"
+                                        Margin="0,0,0,4"
+                                        Click="DownloadBridgeEngines_Click"/>
+                            </WrapPanel>
+
+                            <TextBlock x:Name="BridgeEnginesStatusText"
+                                       Text="Ядра: ..."
+                                       Foreground="{StaticResource TextMutedBrush}"
+                                       FontSize="11"
+                                       Margin="0,0,0,8"/>
+
+                            <TextBlock Text="Сохранённые конфиги (шифруются DPAPI):"
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="11.5"
+                                       FontWeight="SemiBold"
+                                       Margin="0,0,0,6"/>
+
+                            <ItemsControl x:Name="VpsBridgeProfilesList" Margin="0,0,0,10">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{Binding CardBg}"
+                                                BorderBrush="{Binding CardBorder}"
+                                                BorderThickness="1"
+                                                CornerRadius="8"
+                                                Padding="10,7"
+                                                Margin="0,0,0,5">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                    <TextBlock Text="{Binding Name}"
+                                                               Foreground="{StaticResource TextPrimaryBrush}"
+                                                               FontWeight="SemiBold"
+                                                               FontSize="12.5"/>
+                                                    <TextBlock Text="{Binding EndpointSummary}"
+                                                               Foreground="{StaticResource TextMutedBrush}"
+                                                               FontFamily="Consolas"
+                                                               FontSize="11"
+                                                               TextTrimming="CharacterEllipsis"/>
+                                                </StackPanel>
+                                                <Border Grid.Column="1"
+                                                        Background="#181E2B"
+                                                        BorderBrush="#252E40"
+                                                        BorderThickness="1"
+                                                        CornerRadius="6"
+                                                        Padding="7,2"
+                                                        VerticalAlignment="Center"
+                                                        Margin="0,0,8,0">
+                                                    <TextBlock Text="{Binding KindLabel}"
+                                                               Foreground="#93C5FD"
+                                                               FontSize="10.5"
+                                                               FontWeight="SemiBold"/>
+                                                </Border>
+                                                <Button Grid.Column="2"
+                                                        Content="{Binding SelectButtonText}"
+                                                        Style="{StaticResource GhostButton}"
+                                                        Padding="9,4"
+                                                        FontSize="11"
+                                                        Margin="0,0,6,0"
+                                                        Tag="{Binding Id}"
+                                                        Click="SelectVpsBridgeProfile_Click"/>
+                                                <Button Grid.Column="3"
+                                                        Content="Удалить"
+                                                        Style="{StaticResource DangerButton}"
+                                                        Padding="8,4"
+                                                        FontSize="11"
+                                                        Tag="{Binding Id}"
+                                                        Click="RemoveVpsBridgeProfile_Click"/>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <TextBlock Text="Программы, работающие через мост (остальные идут через системный VPN):"
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="11.5"
+                                       Margin="0,0,0,6"/>
+                            <ItemsControl x:Name="BridgeAppsWrapControl">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <WrapPanel Orientation="Horizontal"/>
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <CheckBox Style="{StaticResource ToggleSwitchCheckBox}"
+                                                  Content="{Binding DisplayName}"
+                                                  IsChecked="{Binding UseVpsBridge, Mode=OneWay}"
+                                                  Tag="{Binding AppId}"
+                                                  FontSize="11.5"
+                                                  Margin="0,0,12,5"
+                                                  Click="AppUseBridgeToggle_Click"/>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>

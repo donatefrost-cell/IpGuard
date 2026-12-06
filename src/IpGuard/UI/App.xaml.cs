@@ -126,7 +126,7 @@ public partial class App : System.Windows.Application
                     GuardedApp? target = cfg.GuardedApps.FirstOrDefault(a => a.Id == daemonLaunchAppId);
                     if (target is not null)
                     {
-                        LaunchEnvironmentOptions envOpts = new(launchResp.VpnTimezone, launchResp.MaskAppGeoAndWebRtc, launchResp.ForceEnglishBrowserUi, launchResp.IcuTimezoneDir);
+                        LaunchEnvironmentOptions envOpts = new(launchResp.VpnTimezone, launchResp.MaskAppGeoAndWebRtc, launchResp.ForceEnglishBrowserUi, launchResp.IcuTimezoneDir, ProxyServerUrl: launchResp.BridgeProxyUrl);
                         ProcessLauncher.Launch(target, target.ExecutablePath, daemonLaunchArgs, out _, envOpts);
                     }
                 }
@@ -283,6 +283,7 @@ public partial class App : System.Windows.Application
             !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("IPGUARD_SCREENSHOT_PATH")) ||
             !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("IPGUARD_TAB2_SCREENSHOT_PATH")) ||
             !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("IPGUARD_TAB3_SCREENSHOT_PATH")) ||
+            !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("IPGUARD_TAB4_SCREENSHOT_PATH")) ||
             !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("IPGUARD_ADD_DIALOG_SCREENSHOT_PATH"));
 
         _daemonStartedUtc = DateTime.UtcNow;
@@ -460,7 +461,7 @@ public partial class App : System.Windows.Application
                 GuardedApp? app = cfg.GuardedApps.FirstOrDefault(a => a.Id == daemonLaunchAppId);
                 if (app is not null)
                 {
-                    LaunchEnvironmentOptions envOpts = new(launchResp.VpnTimezone, launchResp.MaskAppGeoAndWebRtc, launchResp.ForceEnglishBrowserUi, launchResp.IcuTimezoneDir);
+                    LaunchEnvironmentOptions envOpts = new(launchResp.VpnTimezone, launchResp.MaskAppGeoAndWebRtc, launchResp.ForceEnglishBrowserUi, launchResp.IcuTimezoneDir, ProxyServerUrl: launchResp.BridgeProxyUrl);
                     ProcessLauncher.Launch(app, app.ExecutablePath, daemonLaunchArgs, out _, envOpts);
                 }
             }

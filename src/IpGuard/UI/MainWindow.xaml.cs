@@ -114,6 +114,35 @@ public partial class MainWindow : Window
         public required System.Windows.Media.Brush MessageBrush { get; init; }
     }
 
+    public sealed class TraceFindingRow
+    {
+        public required TraceFinding Finding { get; init; }
+        public required string CategoryLabel { get; init; }
+        public required System.Windows.Media.Brush CategoryBg { get; init; }
+        public required System.Windows.Media.Brush CategoryFg { get; init; }
+        public required string LocationHeader { get; init; }
+        public required string MaskedPreview { get; init; }
+        public required Visibility RemoveButtonVisibility { get; init; }
+    }
+
+    public sealed class VpsBridgeProfileRow
+    {
+        public required string Id { get; init; }
+        public required string Name { get; init; }
+        public required string EndpointSummary { get; init; }
+        public required string KindLabel { get; init; }
+        public required string SelectButtonText { get; init; }
+        public required System.Windows.Media.Brush CardBg { get; init; }
+        public required System.Windows.Media.Brush CardBorder { get; init; }
+    }
+
+    public sealed class BridgeAppRouteRow
+    {
+        public required string AppId { get; init; }
+        public required string DisplayName { get; init; }
+        public required bool UseVpsBridge { get; init; }
+    }
+
     private readonly GuardDaemon _daemon;
     private readonly IfeoManager _ifeoManager;
     private readonly IFirewallManager _firewallManager;
@@ -140,6 +169,11 @@ public partial class MainWindow : Window
     private string? _lastSiteFoldersSignature;
     private List<BrowserChoiceItem>? _cachedBrowsers;
     private ShieldVisualState? _lastWindowIconState;
+    private UpdateCheckResult? _latestUpdateResult;
+    private bool _extrasLocalTraceScanMode = true;
+    private string? _lastTraceZipPath;
+    private readonly IpReputationChecker _ipReputationChecker = new();
+    private readonly GitHubUpdateChecker _updateChecker = new();
     private readonly HashSet<string> _expandedFolderIds = new(StringComparer.OrdinalIgnoreCase);
 
     private static SolidColorBrush FreezeBrush(byte r, byte g, byte b)
@@ -263,6 +297,7 @@ public partial class MainWindow : Window
         _daemon.ActivityLogged += _ => Dispatcher.BeginInvoke(ScheduleLogRefresh);
         _daemon.IpStatusUpdated += _ => Dispatcher.BeginInvoke(ScheduleRefresh);
         _daemon.StateChanged += () => Dispatcher.BeginInvoke(ScheduleRefresh);
+        _daemon.BridgeManager.StateChanged += () => Dispatcher.BeginInvoke(ScheduleRefresh);
 
         Loaded += async (_, _) =>
         {
@@ -277,9 +312,11 @@ public partial class MainWindow : Window
             string? screenshotPath = Environment.GetEnvironmentVariable("IPGUARD_SCREENSHOT_PATH");
             string? tab2ScreenshotPath = Environment.GetEnvironmentVariable("IPGUARD_TAB2_SCREENSHOT_PATH");
             string? tab3ScreenshotPath = Environment.GetEnvironmentVariable("IPGUARD_TAB3_SCREENSHOT_PATH");
+            string? tab4ScreenshotPath = Environment.GetEnvironmentVariable("IPGUARD_TAB4_SCREENSHOT_PATH");
             if (!string.IsNullOrWhiteSpace(screenshotPath) ||
                 !string.IsNullOrWhiteSpace(tab2ScreenshotPath) ||
-                !string.IsNullOrWhiteSpace(tab3ScreenshotPath))
+                !string.IsNullOrWhiteSpace(tab3ScreenshotPath) ||
+                !string.IsNullOrWhiteSpace(tab4ScreenshotPath))
             {
                 await Task.Delay(2500);
                 if (!string.IsNullOrWhiteSpace(screenshotPath))
@@ -304,6 +341,14 @@ public partial class MainWindow : Window
                     RefreshAll();
                     UpdateLayout();
                     SaveClientScreenshot(tab3ScreenshotPath);
+                }
+
+                if (!string.IsNullOrWhiteSpace(tab4ScreenshotPath))
+                {
+                    TabExtrasRadio.IsChecked = true;
+                    RefreshAll();
+                    UpdateLayout();
+                    SaveClientScreenshot(tab4ScreenshotPath);
                 }
 
                 _allowRealClose = true;
@@ -648,7 +693,7 @@ public partial class MainWindow : Window
                 {
                     Id = a.Id,
                     DisplayName = a.DisplayName,
-                    KindLabel = a.KindLabel,
+                    KindLabel = cfg.VpsBridgeEnabled && a.UseVpsBridge ? "Мост VPS" : a.KindLabel,
                     PathLine = string.IsNullOrWhiteSpace(a.ExecutablePath) ? a.ExeName : $"{a.ExeName} • {a.ExecutablePath}",
                     Enabled = a.Enabled,
                     StatusText = statusText,
@@ -659,7 +704,7 @@ public partial class MainWindow : Window
                 };
             }).ToList();
 
-            string appsSig = string.Join(";", appRows.Select(r => $"{r.Id}:{r.DisplayName}:{r.Enabled}:{r.StatusText}:{r.RelaunchTzVisibility}"));
+            string appsSig = string.Join(";", appRows.Select(r => $"{r.Id}:{r.DisplayName}:{r.KindLabel}:{r.Enabled}:{r.StatusText}:{r.RelaunchTzVisibility}"));
             if (!string.Equals(_lastAppsSignature, appsSig, StringComparison.Ordinal))
             {
                 _lastAppsSignature = appsSig;
@@ -726,6 +771,11 @@ public partial class MainWindow : Window
         if (TabSitesRadio.IsChecked == true)
         {
             RefreshSiteGuardSection(cfg);
+        }
+
+        if (TabExtrasRadio.IsChecked == true)
+        {
+            RefreshExtrasBridgeSection(cfg);
         }
 
         RefreshLogsOnly();
@@ -1597,7 +1647,7 @@ public partial class MainWindow : Window
 
     private void NavTab_Checked(object sender, RoutedEventArgs e)
     {
-        if (TabProtectionPanel is null || TabVpnIsolationPanel is null || TabSitesPanel is null)
+        if (TabProtectionPanel is null || TabVpnIsolationPanel is null || TabSitesPanel is null || TabExtrasPanel is null)
         {
             return;
         }
@@ -1605,6 +1655,12 @@ public partial class MainWindow : Window
         TabProtectionPanel.Visibility = TabProtectionRadio.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         TabVpnIsolationPanel.Visibility = TabVpnIsolationRadio.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         TabSitesPanel.Visibility = TabSitesRadio.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        TabExtrasPanel.Visibility = TabExtrasRadio.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (TabExtrasRadio.IsChecked == true)
+        {
+            AppVersionBadgeText.Text = $"v{GitHubUpdateChecker.GetCurrentAppVersion()}";
+        }
+
         RefreshAll();
     }
 
@@ -2517,5 +2573,520 @@ public partial class MainWindow : Window
         }
 
         return false;
+    }
+
+    // ---- Tab 4: Extra Tools Handlers ----
+
+    private async void CheckIpReputation_Click(object sender, RoutedEventArgs e)
+    {
+        CheckIpReputationButton.IsEnabled = false;
+        IpReputationResultBox.Visibility = Visibility.Visible;
+        IpReputationResultBox.Background = BrushSlateBg;
+        IpReputationResultBox.BorderBrush = BrushSlateBorder;
+        IpReputationResultText.Text = "Проверяю внешний IP по чёрным спискам DNSBL и 3 GeoIP-базам...";
+        IpReputationResultText.Foreground = BrushSlateText;
+
+        try
+        {
+            IpCheckResult ipCheck = await _daemon.RefreshIpNowAsync();
+            if (!ipCheck.Success || string.IsNullOrWhiteSpace(ipCheck.DetectedIp))
+            {
+                IpReputationResultBox.Background = BrushAmberBg;
+                IpReputationResultBox.BorderBrush = BrushAmberBorder;
+                IpReputationResultText.Foreground = BrushAmberText;
+                IpReputationResultText.Text = $"Не удалось определить внешний IP: {ipCheck.ErrorMessage ?? "нет сети"}.";
+                return;
+            }
+
+            IpReputationReport report = await _ipReputationChecker.CheckAsync(ipCheck.DetectedIp);
+            IpReputationResultText.Text = report.Summary;
+            if (report.IsClean)
+            {
+                IpReputationResultBox.Background = BrushGreenBg;
+                IpReputationResultBox.BorderBrush = BrushGreenBorder;
+                IpReputationResultText.Foreground = BrushGreenText;
+            }
+            else
+            {
+                IpReputationResultBox.Background = BrushAmberBg;
+                IpReputationResultBox.BorderBrush = BrushAmberBorder;
+                IpReputationResultText.Foreground = BrushAmberText;
+            }
+        }
+        finally
+        {
+            CheckIpReputationButton.IsEnabled = true;
+        }
+    }
+
+    private async void CheckUpdates_Click(object sender, RoutedEventArgs e)
+    {
+        CheckUpdatesButton.IsEnabled = false;
+        UpdateStatusText.Visibility = Visibility.Visible;
+        UpdateStatusText.Foreground = BrushSlateText;
+        UpdateStatusText.Text = "Проверяю последний релиз на GitHub (donatefrost-cell/IpGuard)...";
+
+        try
+        {
+            UpdateCheckResult res = await _updateChecker.CheckLatestAsync();
+            _latestUpdateResult = res;
+            if (!res.Success)
+            {
+                UpdateStatusText.Foreground = BrushAmberText;
+                UpdateStatusText.Text = res.ErrorMessage ?? "Не удалось проверить обновления.";
+                DownloadUpdateButton.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            if (res.UpdateAvailable)
+            {
+                UpdateStatusText.Foreground = BrushGreenText;
+                UpdateStatusText.Text = $"Доступна новая версия v{res.LatestVersion} (у вас v{res.CurrentVersion}).";
+                DownloadUpdateButton.Visibility = !string.IsNullOrWhiteSpace(res.ZipDownloadUrl)
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+            }
+            else
+            {
+                UpdateStatusText.Foreground = BrushGreenText;
+                UpdateStatusText.Text = $"Установлена актуальная версия v{res.CurrentVersion} (на GitHub: v{res.LatestVersion}).";
+                DownloadUpdateButton.Visibility = Visibility.Collapsed;
+            }
+        }
+        finally
+        {
+            CheckUpdatesButton.IsEnabled = true;
+        }
+    }
+
+    private async void DownloadUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        if (_latestUpdateResult is null || !_latestUpdateResult.UpdateAvailable)
+        {
+            return;
+        }
+
+        DownloadUpdateButton.IsEnabled = false;
+        UpdateStatusText.Visibility = Visibility.Visible;
+        UpdateStatusText.Foreground = BrushSlateText;
+        UpdateStatusText.Text = $"Скачиваю v{_latestUpdateResult.LatestVersion} и проверяю SHA-256...";
+
+        try
+        {
+            string exeDir = Path.GetDirectoryName(Environment.ProcessPath ?? string.Empty) ?? AppContext.BaseDirectory;
+            DirectoryInfo? exeDirInfo = new(exeDir);
+            string repoOrBundleRoot = string.Equals(exeDirInfo.Name, "app", StringComparison.OrdinalIgnoreCase) && exeDirInfo.Parent is not null
+                ? exeDirInfo.Parent.FullName
+                : exeDir;
+            string stagingDir = Path.Combine(repoOrBundleRoot, "staging");
+
+            (bool ok, string msg) = await _updateChecker.DownloadAndStageUpdateAsync(_latestUpdateResult, stagingDir);
+            UpdateStatusText.Foreground = ok ? BrushGreenText : BrushAmberText;
+            UpdateStatusText.Text = msg;
+            if (ok)
+            {
+                DownloadUpdateButton.Visibility = Visibility.Collapsed;
+            }
+        }
+        finally
+        {
+            DownloadUpdateButton.IsEnabled = true;
+        }
+    }
+
+    private void ResetClaudeDevice_Click(object sender, RoutedEventArgs e)
+    {
+        if (_daemon.ConfigSnapshot.ProtectionEnabled &&
+            !EnsureAuthorizedForSensitiveChange("Сброс Device ID, кук и кэша Claude Desktop."))
+        {
+            return;
+        }
+
+        MessageBoxResult confirm = System.Windows.MessageBox.Show(
+            this,
+            "Закрыть Claude Desktop, сохранить резервную копию и очистить Device ID, куки и кэш?\n\nНастройки MCP-серверов (claude_desktop_config.json) останутся нетронутыми.",
+            "IpGuard — Как новый ПК (Claude)",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+        if (confirm != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        DeviceResetResult result = DeviceResetService.ResetClaudeDesktop();
+        DeviceResetStatusText.Visibility = Visibility.Visible;
+        DeviceResetStatusText.Foreground = result.Ok ? BrushGreenText : BrushAmberText;
+        DeviceResetStatusText.Text = result.Message;
+    }
+
+    private void ResetCleanBrowser_Click(object sender, RoutedEventArgs e)
+    {
+        if (_daemon.ConfigSnapshot.ProtectionEnabled &&
+            !EnsureAuthorizedForSensitiveChange("Сброс чистого профиля Chrome/Edge."))
+        {
+            return;
+        }
+
+        MessageBoxResult confirm = System.Windows.MessageBox.Show(
+            this,
+            "Очистить чистый профиль ИИ-браузера (куки, кэш и историю входов)?\n\nВаш обычный Яндекс Браузер не будет затронут.",
+            "IpGuard — Сброс чистого профиля",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+        if (confirm != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        DeviceResetResult result = DeviceResetService.ResetCleanAiBrowser();
+        DeviceResetStatusText.Visibility = Visibility.Visible;
+        DeviceResetStatusText.Foreground = result.Ok ? BrushGreenText : BrushAmberText;
+        DeviceResetStatusText.Text = result.Message;
+    }
+
+    private void ScanLocalTraces_Click(object sender, RoutedEventArgs e)
+    {
+        _extrasLocalTraceScanMode = true;
+        _lastTraceZipPath = null;
+        TraceScanReport report = LocalTraceScanner.ScanLocalClaudeMemory();
+        BindTraceReport(report);
+    }
+
+    private void ScanZipTraces_Click(object sender, RoutedEventArgs e)
+    {
+        Microsoft.Win32.OpenFileDialog dlg = new()
+        {
+            Title = "Выберите выгрузку чатов Claude или ChatGPT (.zip)",
+            Filter = "ZIP архивы (*.zip)|*.zip|Все файлы (*.*)|*.*",
+            CheckFileExists = true
+        };
+        if (dlg.ShowDialog(this) != true)
+        {
+            return;
+        }
+
+        _extrasLocalTraceScanMode = false;
+        _lastTraceZipPath = dlg.FileName;
+        TraceScanReport report = LocalTraceScanner.ScanZipExport(dlg.FileName);
+        BindTraceReport(report);
+    }
+
+    private void RemoveTraceLine_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not TraceFindingRow row)
+        {
+            return;
+        }
+
+        (bool ok, string msg, string? _) = LocalTraceScanner.RemoveFlaggedLine(row.Finding.SourcePath, row.Finding.LineNumber);
+        TracesSummaryText.Visibility = Visibility.Visible;
+        TracesSummaryText.Foreground = ok ? BrushGreenText : BrushAmberText;
+        TracesSummaryText.Text = msg;
+
+        TraceScanReport updated = _extrasLocalTraceScanMode
+            ? LocalTraceScanner.ScanLocalClaudeMemory()
+            : (!string.IsNullOrWhiteSpace(_lastTraceZipPath)
+                ? LocalTraceScanner.ScanZipExport(_lastTraceZipPath)
+                : new TraceScanReport(0, [], msg));
+        BindTraceReport(updated, preserveSummary: true);
+    }
+
+    private void BindTraceReport(TraceScanReport report, bool preserveSummary = false)
+    {
+        if (!preserveSummary)
+        {
+            TracesSummaryText.Visibility = Visibility.Visible;
+            TracesSummaryText.Foreground = report.Findings.Count == 0 ? BrushGreenText : BrushAmberText;
+            TracesSummaryText.Text = report.Summary;
+        }
+
+        TraceFindingsList.ItemsSource = report.Findings.Select(f =>
+        {
+            (string catLabel, System.Windows.Media.Brush bg, System.Windows.Media.Brush fg) = f.Category switch
+            {
+                TraceCategory.Secret => ("Секрет", BrushRedBg, BrushRedText),
+                TraceCategory.Personal => ("Личное", BrushAmberBg, BrushAmberText),
+                _ => ("РФ / пояс", BrushBluePillBg, BrushBluePillText)
+            };
+
+            return new TraceFindingRow
+            {
+                Finding = f,
+                CategoryLabel = catLabel,
+                CategoryBg = bg,
+                CategoryFg = fg,
+                LocationHeader = $"{f.RuleName} • {f.SourceLabel}:{f.LineNumber}",
+                MaskedPreview = f.MaskedPreview,
+                RemoveButtonVisibility = f.CanRemoveLine ? Visibility.Visible : Visibility.Collapsed
+            };
+        }).ToList();
+    }
+
+    private void RefreshExtrasBridgeSection(GuardConfig cfg)
+    {
+        VpsBridgeEnabledCheck.IsChecked = cfg.VpsBridgeEnabled;
+
+        bool running = _daemon.BridgeManager.IsRunning;
+        int port = _daemon.BridgeManager.ListenPort;
+        string? exitIp = _daemon.BridgeManager.LastBridgeExitIp;
+
+        if (running && port > 0)
+        {
+            VpsBridgeStatusBadge.Background = BrushGreenBg;
+            VpsBridgeStatusBadge.BorderBrush = BrushGreenBorder;
+            VpsBridgeStatusText.Foreground = BrushGreenText;
+            VpsBridgeStatusText.Text = string.IsNullOrWhiteSpace(exitIp)
+                ? $"Мост 127.0.0.1:{port}"
+                : $"Мост 127.0.0.1:{port} ({exitIp})";
+            ToggleVpsBridgeRunButton.Content = "Остановить мост";
+        }
+        else if (cfg.VpsBridgeEnabled)
+        {
+            VpsBridgeStatusBadge.Background = BrushAmberBg;
+            VpsBridgeStatusBadge.BorderBrush = BrushAmberBorder;
+            VpsBridgeStatusText.Foreground = BrushAmberText;
+            VpsBridgeStatusText.Text = cfg.VpsBridgeProfiles.Count == 0 ? "Нет конфига" : "Остановлен (проверка)";
+            ToggleVpsBridgeRunButton.Content = "Запустить мост";
+        }
+        else
+        {
+            VpsBridgeStatusBadge.Background = BrushSlateBg;
+            VpsBridgeStatusBadge.BorderBrush = BrushSlateBorder;
+            VpsBridgeStatusText.Foreground = BrushMutedText;
+            VpsBridgeStatusText.Text = "Мост выкл";
+            ToggleVpsBridgeRunButton.Content = "Запустить мост";
+        }
+
+        bool hasAwg = File.Exists(BridgeEngineDownloader.GetAwgWireproxyPath());
+        bool hasSing = File.Exists(BridgeEngineDownloader.GetSingBoxPath());
+        BridgeEnginesStatusText.Text =
+            $"Ядра в %LOCALAPPDATA%\\IpGuard\\Engines: awg-wireproxy {(hasAwg ? "готов" : "не скачан")} • sing-box {(hasSing ? "готов" : "не скачан")}";
+
+        string? selectedId = cfg.ActiveVpsBridgeProfileId;
+        if (string.IsNullOrWhiteSpace(selectedId) && cfg.VpsBridgeProfiles.Count > 0)
+        {
+            selectedId = cfg.VpsBridgeProfiles[0].Id;
+        }
+
+        VpsBridgeProfilesList.ItemsSource = cfg.VpsBridgeProfiles.Select(p =>
+        {
+            bool isSelected = string.Equals(p.Id, selectedId, StringComparison.Ordinal);
+            return new VpsBridgeProfileRow
+            {
+                Id = p.Id,
+                Name = p.Name,
+                EndpointSummary = string.IsNullOrWhiteSpace(p.EndpointSummary) ? "локальный конфиг" : p.EndpointSummary,
+                KindLabel = VpsConfigParser.GetKindBadgeLabel(p.Kind),
+                SelectButtonText = isSelected ? "Активен" : "Выбрать",
+                CardBg = isSelected ? BrushBluePillBg : BrushSlateBg,
+                CardBorder = isSelected ? BrushBluePillBorder : BrushSlateBorder
+            };
+        }).ToList();
+
+        BridgeAppsWrapControl.ItemsSource = cfg.GuardedApps.Select(a => new BridgeAppRouteRow
+        {
+            AppId = a.Id,
+            DisplayName = a.DisplayName,
+            UseVpsBridge = a.UseVpsBridge
+        }).ToList();
+    }
+
+    private async void VpsBridgeEnabledCheck_Click(object sender, RoutedEventArgs e)
+    {
+        bool enable = VpsBridgeEnabledCheck.IsChecked == true;
+        if (!enable && !EnsureAuthorizedForSensitiveChange("Выключение локального моста VPS"))
+        {
+            VpsBridgeEnabledCheck.IsChecked = _daemon.ConfigSnapshot.VpsBridgeEnabled;
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        cfg.VpsBridgeEnabled = enable;
+        await _daemon.ApplyConfigAsync(cfg);
+
+        if (!enable)
+        {
+            _daemon.BridgeManager.Stop();
+        }
+        else
+        {
+            VpsBridgeProfile? active = cfg.VpsBridgeProfiles.FirstOrDefault(p => p.Id == cfg.ActiveVpsBridgeProfileId)
+                ?? cfg.VpsBridgeProfiles.FirstOrDefault();
+            if (active is not null && !_daemon.BridgeManager.IsRunning)
+            {
+                _ = await _daemon.BridgeManager.StartAsync(active);
+            }
+        }
+
+        RefreshAll();
+    }
+
+    private async void AddVpsBridgeProfile_Click(object sender, RoutedEventArgs e)
+    {
+        AddVpsConfigDialog dlg = new() { Owner = this };
+        if (dlg.ShowDialog() != true || dlg.CreatedProfile is null)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        cfg.VpsBridgeProfiles.Add(dlg.CreatedProfile);
+        if (string.IsNullOrWhiteSpace(cfg.ActiveVpsBridgeProfileId))
+        {
+            cfg.ActiveVpsBridgeProfileId = dlg.CreatedProfile.Id;
+        }
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void SelectVpsBridgeProfile_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string id)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        VpsBridgeProfile? chosen = cfg.VpsBridgeProfiles.FirstOrDefault(p => string.Equals(p.Id, id, StringComparison.Ordinal));
+        if (chosen is null)
+        {
+            return;
+        }
+
+        cfg.ActiveVpsBridgeProfileId = chosen.Id;
+        await _daemon.ApplyConfigAsync(cfg);
+
+        if (_daemon.BridgeManager.IsRunning || cfg.VpsBridgeEnabled)
+        {
+            (bool ok, _, string msg) = await _daemon.BridgeManager.StartAsync(chosen);
+            if (!ok)
+            {
+                System.Windows.MessageBox.Show(this, msg, "IpGuard — Мост VPS", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        RefreshAll();
+    }
+
+    private async void RemoveVpsBridgeProfile_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string id)
+        {
+            return;
+        }
+
+        if (!EnsureAuthorizedForSensitiveChange("Удаление профиля моста VPS"))
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        cfg.VpsBridgeProfiles.RemoveAll(p => string.Equals(p.Id, id, StringComparison.Ordinal));
+        if (string.Equals(cfg.ActiveVpsBridgeProfileId, id, StringComparison.Ordinal))
+        {
+            cfg.ActiveVpsBridgeProfileId = cfg.VpsBridgeProfiles.FirstOrDefault()?.Id;
+            if (string.Equals(_daemon.BridgeManager.ActiveProfileId, id, StringComparison.Ordinal))
+            {
+                _daemon.BridgeManager.Stop();
+            }
+        }
+
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void ToggleVpsBridgeRun_Click(object sender, RoutedEventArgs e)
+    {
+        if (_daemon.BridgeManager.IsRunning)
+        {
+            _daemon.BridgeManager.Stop();
+            RefreshAll();
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        VpsBridgeProfile? active = cfg.VpsBridgeProfiles.FirstOrDefault(p => string.Equals(p.Id, cfg.ActiveVpsBridgeProfileId, StringComparison.Ordinal))
+            ?? cfg.VpsBridgeProfiles.FirstOrDefault();
+
+        if (active is null)
+        {
+            System.Windows.MessageBox.Show(this, "Сначала добавьте конфиг AmneziaWG (.conf / vpn://), VLESS, SSH или прокси.", "IpGuard", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        ToggleVpsBridgeRunButton.IsEnabled = false;
+        try
+        {
+            (bool ok, _, string msg) = await _daemon.BridgeManager.StartAsync(active);
+            if (!ok)
+            {
+                System.Windows.MessageBox.Show(this, msg, "IpGuard — Запуск моста", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+        finally
+        {
+            ToggleVpsBridgeRunButton.IsEnabled = true;
+            RefreshAll();
+        }
+    }
+
+    private async void CheckVpsBridgeIp_Click(object sender, RoutedEventArgs e)
+    {
+        CheckVpsBridgeIpButton.IsEnabled = false;
+        try
+        {
+            IpCheckResult res = await _daemon.BridgeManager.CheckBridgeExternalIpAsync();
+            VpnGeoProfile? geo = _daemon.BridgeManager.LastBridgeGeo;
+            if (res.Success && geo is null && !string.IsNullOrWhiteSpace(res.DetectedIp))
+            {
+                geo = await GeoIpLookup.LookupAsync(res.DetectedIp);
+            }
+            string text = res.Success
+                ? $"Внешний IP через мост: {res.DetectedIp}" + (geo is not null ? $" ({geo.CountryCode}, {geo.CountryName}, TZ: {geo.IanaTimezone})" : string.Empty)
+                : $"Проверка моста не удалась: {res.ErrorMessage}";
+            System.Windows.MessageBox.Show(this, text, "IpGuard — Проверка IP моста", MessageBoxButton.OK, res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        }
+        finally
+        {
+            CheckVpsBridgeIpButton.IsEnabled = true;
+            RefreshAll();
+        }
+    }
+
+    private async void DownloadBridgeEngines_Click(object sender, RoutedEventArgs e)
+    {
+        DownloadBridgeEnginesButton.IsEnabled = false;
+        BridgeEnginesStatusText.Text = "Скачивание awg-wireproxy и sing-box...";
+        try
+        {
+            (bool awgOk, _, string awgMsg) = await BridgeEngineDownloader.EnsureAwgWireproxyAsync();
+            (bool singOk, _, string singMsg) = await BridgeEngineDownloader.EnsureSingBoxAsync();
+            string summary = $"awg-wireproxy: {(awgOk ? "OK" : awgMsg)}\nsing-box: {(singOk ? "OK" : singMsg)}";
+            System.Windows.MessageBox.Show(this, summary, "IpGuard — Ядра моста", MessageBoxButton.OK, awgOk && singOk ? MessageBoxImage.Information : MessageBoxImage.Warning);
+        }
+        finally
+        {
+            DownloadBridgeEnginesButton.IsEnabled = true;
+            RefreshAll();
+        }
+    }
+
+    private async void AppUseBridgeToggle_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.CheckBox cb || cb.Tag is not string appId)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        GuardedApp? app = cfg.GuardedApps.FirstOrDefault(a => string.Equals(a.Id, appId, StringComparison.Ordinal));
+        if (app is null)
+        {
+            return;
+        }
+
+        app.UseVpsBridge = cb.IsChecked == true;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
     }
 }

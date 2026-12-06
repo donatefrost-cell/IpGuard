@@ -195,7 +195,7 @@ public partial class InterceptWindow : Window
             {
                 SetAllowedState(launchResp.DetectedIp);
                 await Task.Delay(180);
-                LaunchEnvironmentOptions envOpts = new(launchResp.VpnTimezone, launchResp.MaskAppGeoAndWebRtc, launchResp.ForceEnglishBrowserUi, launchResp.IcuTimezoneDir);
+                LaunchEnvironmentOptions envOpts = new(launchResp.VpnTimezone, launchResp.MaskAppGeoAndWebRtc, launchResp.ForceEnglishBrowserUi, launchResp.IcuTimezoneDir, ProxyServerUrl: launchResp.BridgeProxyUrl);
                 if (!ProcessLauncher.Launch(_app, _app.ExecutablePath, _extraArgs, out string? launchError, envOpts))
                 {
                     SetBlockedState(new IpcResponse
@@ -329,7 +329,7 @@ public partial class InterceptWindow : Window
         {
             SetAllowedState(response.DetectedIp);
             await Task.Delay(200);
-            LaunchEnvironmentOptions envOpts = new(response.VpnTimezone, response.MaskAppGeoAndWebRtc, response.ForceEnglishBrowserUi, response.IcuTimezoneDir);
+            LaunchEnvironmentOptions envOpts = new(response.VpnTimezone, response.MaskAppGeoAndWebRtc, response.ForceEnglishBrowserUi, response.IcuTimezoneDir, ProxyServerUrl: response.BridgeProxyUrl);
             if (!ProcessLauncher.Launch(_app, _invocation.RawTargetExe, _extraArgs, out string? launchError, envOpts))
             {
                 SetBlockedState(new IpcResponse

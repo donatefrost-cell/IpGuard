@@ -258,6 +258,7 @@ public sealed class GuardDaemon : IDisposable
     private readonly PrivacyIsolationManager _privacyIsolationManager;
     private readonly SystemGeoShield _systemGeoShield;
     private readonly IProcessEnvironmentInspector _processEnvInspector;
+    private readonly LocalVpsBridgeManager _bridgeManager;
     private readonly Func<string, CancellationToken, Task<VpnGeoProfile?>> _geoLookup;
     private readonly Func<bool> _hasActiveVpnTunnel;
     private readonly Action? _trayGhostSweeper;
@@ -304,6 +305,7 @@ public sealed class GuardDaemon : IDisposable
 
     public IpCheckResult? LastIpCheck { get; private set; }
     public VpnGeoProfile? CurrentVpnGeo { get; private set; }
+    public LocalVpsBridgeManager BridgeManager => _bridgeManager;
 
     public GuardConfig ConfigSnapshot
     {
@@ -382,7 +384,8 @@ public sealed class GuardDaemon : IDisposable
         Func<bool>? hasActiveVpnTunnel = null,
         SiteGuardProxy? siteGuardProxy = null,
         HostsSiteBlocker? hostsSiteBlocker = null,
-        IProcessEnvironmentInspector? processEnvInspector = null)
+        IProcessEnvironmentInspector? processEnvInspector = null,
+        LocalVpsBridgeManager? bridgeManager = null)
     {
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _ipChecker = ipChecker ?? throw new ArgumentNullException(nameof(ipChecker));
@@ -396,6 +399,7 @@ public sealed class GuardDaemon : IDisposable
         _processEnvInspector = processEnvInspector ?? (processInspector is null or WindowsProcessInspector
             ? new WindowsProcessEnvironmentInspector()
             : NullProcessEnvironmentInspector.Instance);
+        _bridgeManager = bridgeManager ?? new LocalVpsBridgeManager();
         _geoLookup = geoLookup ?? GeoIpLookup.LookupAsync;
         _hasActiveVpnTunnel = hasActiveVpnTunnel ?? (() => WindowsFirewallManager.DiscoverActiveVpnAddresses().Count > 0);
         _siteGuardProxy = siteGuardProxy;
@@ -1128,7 +1132,24 @@ public sealed class GuardDaemon : IDisposable
             return (false, "Пояс VPN ещё не определён — выберите пояс во вкладке «VPN-щит и изоляция».");
         }
 
-        if (snap.ProtectionEnabled)
+        bool useBridge = snap.VpsBridgeEnabled && target.UseVpsBridge;
+        string? bridgeProxyUrl = null;
+        if (useBridge)
+        {
+            if (!_bridgeManager.IsRunning || string.IsNullOrWhiteSpace(_bridgeManager.LocalHttpProxyUrl))
+            {
+                return (false, "Локальный мост VPS не запущен — включите его во вкладке «Доп. функции».");
+            }
+
+            IpCheckResult bridgeCheck = await _bridgeManager.CheckBridgeExternalIpAsync(ct).ConfigureAwait(false);
+            if (!bridgeCheck.Success)
+            {
+                return (false, $"Нет выхода через мост VPS: {bridgeCheck.ErrorMessage ?? "проверьте конфиг"}.");
+            }
+
+            bridgeProxyUrl = _bridgeManager.LocalHttpProxyUrl;
+        }
+        else if (snap.ProtectionEnabled)
         {
             IpCheckResult check = await RefreshIpNowAsync(ct).ConfigureAwait(false);
             if (!check.Success || !IsIpAllowed(check.DetectedIp))
@@ -1154,13 +1175,21 @@ public sealed class GuardDaemon : IDisposable
             _ = _processInspector.TerminateProcesses(liveApp.ExeName);
             DisarmSessionLocked(liveApp, bypassPinOnce: false, isWindowRestore: false);
             TryUnblockApp(liveApp.Id);
+            if (liveApp.UseVpsBridge && _config.VpsBridgeEnabled)
+            {
+                TryApplyBridgeOnlyFirewall(liveApp);
+            }
+            else
+            {
+                TryRemoveBridgeOnlyFirewall(liveApp.Id);
+            }
             _lastTzLeakStates.Remove(liveApp.Id);
         }
 
         await Task.Delay(700, ct).ConfigureAwait(false);
 
         string? icuDir = EnsureIcuTimezoneDirIfMasked(tz, maskGeo);
-        LaunchEnvironmentOptions envOpts = new(tz, maskGeo, forceEn, icuDir);
+        LaunchEnvironmentOptions envOpts = new(tz, maskGeo, forceEn, icuDir, ProxyServerUrl: bridgeProxyUrl);
         bool launched = ProcessLauncher.Launch(launchedApp, launchedApp.ExecutablePath, string.Empty, out string? error, envOpts);
 
         if (launched)
@@ -1810,7 +1839,10 @@ public sealed class GuardDaemon : IDisposable
             if (!_config.ProtectionEnabled || !app.Enabled)
             {
                 DisarmSessionLocked(app, bypassPinOnce: false, isWindowRestore);
-                return AllowedResponse(app, LastIpCheck?.DetectedIp, _config.ProtectionEnabled, _config.AllowedIps, ResolveTargetTimezone(_config, CurrentVpnGeo), _config.MaskAppGeoAndWebRtc, _config.ForceEnglishBrowserUi);
+                string? passthroughBridge = _config.VpsBridgeEnabled && app.UseVpsBridge && _bridgeManager.IsRunning
+                    ? _bridgeManager.LocalHttpProxyUrl
+                    : null;
+                return AllowedResponse(app, LastIpCheck?.DetectedIp, _config.ProtectionEnabled, _config.AllowedIps, ResolveTargetTimezone(_config, CurrentVpnGeo), _config.MaskAppGeoAndWebRtc, _config.ForceEnglishBrowserUi, passthroughBridge);
             }
 
             appSnapshot = CloneApp(app);
@@ -1863,6 +1895,84 @@ public sealed class GuardDaemon : IDisposable
             Log(ActivityLevel.Warn, $"Одноразовый вход по коду в {appSnapshot.DisplayName}.");
             StateChanged?.Invoke();
             return AllowedResponse(appSnapshot, LastIpCheck?.DetectedIp, protectionEnabled, expectedIps, vpnTz, maskGeo, forceEnUi);
+        }
+
+        bool useBridgeRoute;
+        lock (_stateLock)
+        {
+            useBridgeRoute = _config.VpsBridgeEnabled && appSnapshot.UseVpsBridge;
+        }
+
+        if (useBridgeRoute)
+        {
+            if (!_bridgeManager.IsRunning || string.IsNullOrWhiteSpace(_bridgeManager.LocalHttpProxyUrl))
+            {
+                lock (_stateLock)
+                {
+                    if (_config.GuardedApps.FirstOrDefault(a => string.Equals(a.Id, appId, StringComparison.OrdinalIgnoreCase)) is { } liveBridgeApp)
+                    {
+                        if (!isWindowRestore) TryArmApp(liveBridgeApp);
+                        if (_config.BlockBackgroundTraffic) TryBlockApp(liveBridgeApp);
+                    }
+                }
+
+                return new IpcResponse
+                {
+                    Ok = true,
+                    Allowed = false,
+                    ProtectionEnabled = true,
+                    ExpectedIps = expectedIps,
+                    DetectedIp = LastIpCheck?.DetectedIp,
+                    AppDisplayName = appSnapshot.DisplayName,
+                    ExecutablePath = appSnapshot.ExecutablePath,
+                    Aumid = appSnapshot.Aumid,
+                    ErrorMessage = "Локальный мост VPS не запущен — включите его во вкладке «Доп. функции» или переключите программу на системный VPN."
+                };
+            }
+
+            IpCheckResult bridgeCheck = await _bridgeManager.CheckBridgeExternalIpAsync(_cts.Token).ConfigureAwait(false);
+            lock (_stateLock)
+            {
+                GuardedApp? liveApp = _config.GuardedApps.FirstOrDefault(a =>
+                    string.Equals(a.Id, appId, StringComparison.OrdinalIgnoreCase));
+                if (liveApp is null)
+                {
+                    return new IpcResponse { Ok = false, Allowed = false, ErrorMessage = "Приложение удалено." };
+                }
+
+                if (bridgeCheck.Success)
+                {
+                    if (_config.IsolateGuardedApps)
+                    {
+                        _privacyIsolationManager.ApplyIsolation(liveApp);
+                        TryApplyIsolationFirewall(liveApp);
+                    }
+
+                    TryApplyBridgeOnlyFirewall(liveApp);
+                    DisarmSessionLocked(liveApp, bypassPinOnce: false, isWindowRestore);
+                    string? activeTz = ResolveTargetTimezone(_config, _bridgeManager.LastBridgeGeo ?? CurrentVpnGeo);
+                    Log(ActivityLevel.Allow, $"Разрешён запуск {liveApp.DisplayName} через мост VPS (IP {bridgeCheck.DetectedIp}).");
+                    StateChanged?.Invoke();
+                    return AllowedResponse(liveApp, bridgeCheck.DetectedIp, _config.ProtectionEnabled, _config.AllowedIps, activeTz, _config.MaskAppGeoAndWebRtc, _config.ForceEnglishBrowserUi, _bridgeManager.LocalHttpProxyUrl);
+                }
+
+                if (!isWindowRestore) TryArmApp(liveApp);
+                if (_config.BlockBackgroundTraffic) TryBlockApp(liveApp);
+                Log(ActivityLevel.Block, $"Заблокирован вход в {liveApp.DisplayName} через мост VPS: {bridgeCheck.ErrorMessage}");
+                StateChanged?.Invoke();
+                return new IpcResponse
+                {
+                    Ok = true,
+                    Allowed = false,
+                    ProtectionEnabled = _config.ProtectionEnabled,
+                    DetectedIp = bridgeCheck.DetectedIp,
+                    ExpectedIps = [.. _config.AllowedIps],
+                    AppDisplayName = liveApp.DisplayName,
+                    ExecutablePath = liveApp.ExecutablePath,
+                    Aumid = liveApp.Aumid,
+                    ErrorMessage = bridgeCheck.ErrorMessage ?? "Нет выхода через мост VPS."
+                };
+            }
         }
 
         IpCheckResult check = await RefreshIpNowAsync(_cts.Token).ConfigureAwait(false);
@@ -2378,10 +2488,11 @@ public sealed class GuardDaemon : IDisposable
 
                 if (_config.ProtectionEnabled && runningGuarded.Count > 0)
                 {
-                    if (allowedNow)
+                    foreach (GuardedApp app in runningGuarded)
                     {
-                        // Auto-restore firewall for taskbar/open apps (apps closed in tray stay blocked until opened).
-                        foreach (GuardedApp app in runningGuarded)
+                        bool appUsesBridge = _config.VpsBridgeEnabled && app.UseVpsBridge;
+                        bool appNetOk = appUsesBridge ? _bridgeManager.IsRunning : allowedNow;
+                        if (appNetOk)
                         {
                             if (_activeSessions.TryGetValue(app.Id, out DisarmedSession? s))
                             {
@@ -2402,12 +2513,11 @@ public sealed class GuardDaemon : IDisposable
                                 }
                             }
                         }
-                    }
-                    else
-                    {
-                        string ipLabel = check.Success ? check.DetectedIp ?? "?" : "нет сети / Kill Switch";
-                        foreach (GuardedApp app in runningGuarded)
+                        else
                         {
+                            string ipLabel = appUsesBridge
+                                ? "мост VPS остановлен"
+                                : (check.Success ? check.DetectedIp ?? "?" : "нет сети / Kill Switch");
                             if (_config.KillRunningOnIpMismatch)
                             {
                                 int killed = _processInspector.TerminateProcesses(app.ExeName);
@@ -2944,6 +3054,7 @@ public sealed class GuardDaemon : IDisposable
                 TryDisarmApp(app.ExeName);
                 TryUnblockApp(app.Id);
                 TryRemoveIsolationFirewall(app.Id);
+                TryRemoveBridgeOnlyFirewall(app.Id);
                 _privacyIsolationManager.RemoveIsolation(app);
                 continue;
             }
@@ -2957,6 +3068,15 @@ public sealed class GuardDaemon : IDisposable
             {
                 _privacyIsolationManager.RemoveIsolation(app);
                 TryRemoveIsolationFirewall(app.Id);
+            }
+
+            if (_config.VpsBridgeEnabled && app.UseVpsBridge)
+            {
+                TryApplyBridgeOnlyFirewall(app);
+            }
+            else
+            {
+                TryRemoveBridgeOnlyFirewall(app.Id);
             }
 
             if (_activeSessions.TryGetValue(app.Id, out DisarmedSession? session))
@@ -3236,6 +3356,30 @@ public sealed class GuardDaemon : IDisposable
         }
     }
 
+    private void TryApplyBridgeOnlyFirewall(GuardedApp app)
+    {
+        try
+        {
+            _firewallManager.ApplyBridgeOnlyRules(app);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or COMException)
+        {
+            // Ignore elevation or transient COM limits.
+        }
+    }
+
+    private void TryRemoveBridgeOnlyFirewall(string appId)
+    {
+        try
+        {
+            _firewallManager.RemoveBridgeOnlyRules(appId);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or COMException)
+        {
+            // Ignore transient COM error.
+        }
+    }
+
     private static string? EnsureIcuTimezoneDirIfMasked(string? ianaTimezone, bool maskAppGeoAndWebRtc) =>
         maskAppGeoAndWebRtc && !string.IsNullOrWhiteSpace(ianaTimezone)
             ? IcuTimezoneOverride.EnsureOverrideDirectory(ianaTimezone)
@@ -3248,7 +3392,8 @@ public sealed class GuardDaemon : IDisposable
         List<string> expectedIps,
         string? vpnTimezone,
         bool maskAppGeoAndWebRtc,
-        bool forceEnglishBrowserUi) => new()
+        bool forceEnglishBrowserUi,
+        string? bridgeProxyUrl = null) => new()
     {
         Ok = true,
         Allowed = true,
@@ -3261,7 +3406,8 @@ public sealed class GuardDaemon : IDisposable
         VpnTimezone = vpnTimezone,
         IcuTimezoneDir = EnsureIcuTimezoneDirIfMasked(vpnTimezone, maskAppGeoAndWebRtc),
         MaskAppGeoAndWebRtc = maskAppGeoAndWebRtc,
-        ForceEnglishBrowserUi = forceEnglishBrowserUi
+        ForceEnglishBrowserUi = forceEnglishBrowserUi,
+        BridgeProxyUrl = bridgeProxyUrl
     };
 
     private void OnNetworkChanged(object? sender, EventArgs e)
@@ -3381,7 +3527,19 @@ public sealed class GuardDaemon : IDisposable
         ExecutablePath = a.ExecutablePath,
         Aumid = a.Aumid,
         IconPath = a.IconPath,
-        Enabled = a.Enabled
+        Enabled = a.Enabled,
+        UseVpsBridge = a.UseVpsBridge
+    };
+
+    private static VpsBridgeProfile CloneVpsBridgeProfile(VpsBridgeProfile p) => new()
+    {
+        Id = p.Id,
+        Name = p.Name,
+        Kind = p.Kind,
+        EndpointSummary = p.EndpointSummary,
+        EncryptedPayloadBase64 = p.EncryptedPayloadBase64,
+        ExpectedExitIp = p.ExpectedExitIp,
+        ExpectedIanaTimezone = p.ExpectedIanaTimezone
     };
 
     private static VpnClientApp CloneVpnClient(VpnClientApp c) => new()
@@ -3446,7 +3604,10 @@ public sealed class GuardDaemon : IDisposable
             KillRunningOnIpMismatch = src.KillRunningOnIpMismatch,
             StartWithWindows = src.StartWithWindows,
             GuardedApps = src.GuardedApps.Select(CloneApp).ToList(),
-            VpnClients = src.VpnClients.Select(CloneVpnClient).ToList()
+            VpnClients = src.VpnClients.Select(CloneVpnClient).ToList(),
+            VpsBridgeEnabled = src.VpsBridgeEnabled,
+            ActiveVpsBridgeProfileId = src.ActiveVpsBridgeProfileId,
+            VpsBridgeProfiles = src.VpsBridgeProfiles.Select(CloneVpsBridgeProfile).ToList()
         };
         cloned.SyncFlatGuardedDomainsFromFolders();
         return cloned;
@@ -3464,6 +3625,7 @@ public sealed class GuardDaemon : IDisposable
         NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _pollTimer?.Dispose();
+        _bridgeManager.Dispose();
         _cts.Cancel();
         _cts.Dispose();
         _checkLock.Dispose();

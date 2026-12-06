@@ -1,0 +1,250 @@
+using System.Buffers.Binary;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using IpGuard.Models;
+using IpGuard.Services;
+using Xunit;
+
+namespace IpGuard.Tests;
+
+public sealed class VpsBridgeTests
+{
+    private const string SampleAwgConf = """
+        [Interface]
+        PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+        Address = 10.8.1.2/32
+        DNS = 1.1.1.1
+        Jc = 4
+        Jmin = 40
+        Jmax = 70
+        S1 = 15
+        S2 = 25
+        H1 = 101
+        H2 = 202
+        H3 = 303
+        H4 = 404
+
+        [Peer]
+        PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+        AllowedIPs = 0.0.0.0/0
+        Endpoint = 203.0.113.10:51820
+        """;
+
+    private const string SampleWgConf = """
+        [Interface]
+        PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+        Address = 10.0.0.2/32
+
+        [Peer]
+        PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+        AllowedIPs = 0.0.0.0/0
+        Endpoint = 198.51.100.20:51820
+        """;
+
+    [Fact]
+    public void VpsConfigParser_DpapiRoundTrip_ProtectsAndRestoresSecret()
+    {
+        const string secret = "vless://11111111-1111-1111-1111-111111111111@203.0.113.5:443?security=reality#NL";
+        string protectedStr = VpsConfigParser.ProtectSecret(secret);
+
+        Assert.NotEqual(secret, protectedStr);
+        Assert.StartsWith(OperatingSystem.IsWindows() ? "DPAPI:" : "RAW:", protectedStr, StringComparison.Ordinal);
+        Assert.Equal(secret, VpsConfigParser.UnprotectSecret(protectedStr));
+    }
+
+    [Fact]
+    public void VpsConfigParser_ParsesAmneziaWgAndStandardWireGuardConfs()
+    {
+        bool awgOk = VpsConfigParser.TryParse(SampleAwgConf, out ParsedVpsConfig? awg, out string? awgErr);
+        Assert.True(awgOk, awgErr);
+        Assert.NotNull(awg);
+        Assert.Equal(VpsBridgeKind.AmneziaWg, awg!.Kind);
+        Assert.Equal("203.0.113.10:51820", awg.EndpointSummary);
+        Assert.Contains("Jc = 4", awg.ExtractedWgConf, StringComparison.Ordinal);
+
+        string wireproxyIni = VpsConfigParser.BuildAwgWireproxyConfig(@"C:\temp\wg.conf", 18080, 18081);
+        Assert.Contains(@"WGConfig = C:\temp\wg.conf", wireproxyIni, StringComparison.Ordinal);
+        Assert.Contains("BindAddress = 127.0.0.1:18080", wireproxyIni, StringComparison.Ordinal);
+        Assert.Contains("BindAddress = 127.0.0.1:18081", wireproxyIni, StringComparison.Ordinal);
+
+        bool wgOk = VpsConfigParser.TryParse(SampleWgConf, out ParsedVpsConfig? wg, out string? wgErr);
+        Assert.True(wgOk, wgErr);
+        Assert.NotNull(wg);
+        Assert.Equal(VpsBridgeKind.WireGuard, wg!.Kind);
+        Assert.Equal("198.51.100.20:51820", wg.EndpointSummary);
+    }
+
+    [Fact]
+    public void VpsConfigParser_ParsesSyntheticAmneziaVpnUri()
+    {
+        string innerJson = JsonSerializer.Serialize(new
+        {
+            description = "Test Amsterdam AWG",
+            containers = new[]
+            {
+                new
+                {
+                    container = "amnezia-awg",
+                    awg = new
+                    {
+                        last_config = JsonSerializer.Serialize(new { config = SampleAwgConf })
+                    }
+                }
+            }
+        });
+
+        byte[] rawJson = Encoding.UTF8.GetBytes(innerJson);
+        using MemoryStream compressedStream = new();
+        byte[] header = new byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(header, rawJson.Length);
+        compressedStream.Write(header);
+        using (ZLibStream zlib = new(compressedStream, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            zlib.Write(rawJson);
+        }
+
+        string b64Url = Convert.ToBase64String(compressedStream.ToArray())
+            .TrimEnd('=')
+            .Replace('+', '-')
+            .Replace('/', '_');
+        string uri = "vpn://" + b64Url;
+
+        bool ok = VpsConfigParser.TryParse(uri, out ParsedVpsConfig? parsed, out string? err);
+        Assert.True(ok, err);
+        Assert.NotNull(parsed);
+        Assert.Equal(VpsBridgeKind.AmneziaWg, parsed!.Kind);
+        Assert.Equal("Test Amsterdam AWG", parsed.SuggestedName);
+        Assert.Equal("203.0.113.10:51820", parsed.EndpointSummary);
+    }
+
+    [Theory]
+    [InlineData("vless://11111111-1111-1111-1111-111111111111@203.0.113.20:443?type=tcp&security=reality&sni=example.com&pbk=abc123&fp=chrome#NL-Reality", VpsBridgeKind.SingBoxUri, "203.0.113.20:443")]
+    [InlineData("hy2://secret@203.0.113.21:8443?sni=example.com#Hy2-DE", VpsBridgeKind.SingBoxUri, "203.0.113.21:8443")]
+    [InlineData("trojan://pass123@203.0.113.22:443?sni=example.com#Trojan-FI", VpsBridgeKind.SingBoxUri, "203.0.113.22:443")]
+    [InlineData("ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@203.0.113.23:8388#SS-Node", VpsBridgeKind.SingBoxUri, "203.0.113.23:8388")]
+    [InlineData("socks5://user:pass@203.0.113.24:1080#Socks-Node", VpsBridgeKind.Socks5Proxy, "203.0.113.24:1080")]
+    [InlineData("http://user:pass@203.0.113.25:3128#Http-Node", VpsBridgeKind.HttpProxy, "203.0.113.25:3128")]
+    [InlineData("ssh://ubuntu@203.0.113.26:2222", VpsBridgeKind.SshTunnel, "ubuntu@203.0.113.26:2222")]
+    public void VpsConfigParser_ParsesAllSupportedShareUris(string uri, VpsBridgeKind expectedKind, string expectedEndpoint)
+    {
+        bool ok = VpsConfigParser.TryParse(uri, out ParsedVpsConfig? parsed, out string? err);
+        Assert.True(ok, err);
+        Assert.NotNull(parsed);
+        Assert.Equal(expectedKind, parsed!.Kind);
+        Assert.Equal(expectedEndpoint, parsed.EndpointSummary);
+
+        if (expectedKind == VpsBridgeKind.SingBoxUri)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(parsed.SingBoxOutboundJson));
+            string sbRuntime = VpsConfigParser.BuildSingBoxRuntimeConfigJson(parsed.SingBoxOutboundJson!, 19090);
+            Assert.Contains("\"listen_port\": 19090", sbRuntime, StringComparison.Ordinal);
+            Assert.Contains("\"remote-dns\"", sbRuntime, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task LocalVpsBridgeManager_LoopbackForwarder_TunnelsConnectToUpstreamProxy()
+    {
+        // Start a minimal mock HTTP CONNECT proxy upstream on loopback
+        using TcpListener mockUpstream = new(IPAddress.Loopback, 0);
+        mockUpstream.Start();
+        int upstreamPort = ((IPEndPoint)mockUpstream.LocalEndpoint).Port;
+
+        using CancellationTokenSource serverCts = new(TimeSpan.FromSeconds(5));
+        Task upstreamTask = Task.Run(async () =>
+        {
+            using TcpClient client = await mockUpstream.AcceptTcpClientAsync(serverCts.Token);
+            using NetworkStream stream = client.GetStream();
+            byte[] buf = new byte[1024];
+            int read = await stream.ReadAsync(buf, serverCts.Token);
+            string req = Encoding.ASCII.GetString(buf, 0, read);
+            if (req.Contains("CONNECT example.com:443", StringComparison.OrdinalIgnoreCase))
+            {
+                byte[] okResp = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
+                await stream.WriteAsync(okResp, serverCts.Token);
+                await stream.FlushAsync(serverCts.Token);
+
+                int payloadRead = await stream.ReadAsync(buf, serverCts.Token);
+                if (payloadRead > 0)
+                {
+                    await stream.WriteAsync(buf.AsMemory(0, payloadRead), serverCts.Token);
+                    await stream.FlushAsync(serverCts.Token);
+                }
+            }
+        }, serverCts.Token);
+
+        using LocalVpsBridgeManager bridge = new();
+        int bridgePort = await bridge.StartLoopbackForwarderForTestAsync(
+            new Uri($"http://127.0.0.1:{upstreamPort}"),
+            serverCts.Token);
+
+        Assert.True(bridge.IsRunning);
+        Assert.Equal(bridgePort, bridge.ListenPort);
+        Assert.Equal($"http://127.0.0.1:{bridgePort}", bridge.LocalHttpProxyUrl);
+
+        using TcpClient caller = new();
+        await caller.ConnectAsync(IPAddress.Loopback, bridgePort, serverCts.Token);
+        using NetworkStream callerStream = caller.GetStream();
+
+        byte[] connectReq = Encoding.ASCII.GetBytes("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
+        await callerStream.WriteAsync(connectReq, serverCts.Token);
+        await callerStream.FlushAsync(serverCts.Token);
+
+        byte[] respBuf = new byte[512];
+        int respRead = await callerStream.ReadAsync(respBuf, serverCts.Token);
+        string respText = Encoding.ASCII.GetString(respBuf, 0, respRead);
+        Assert.Contains("200", respText, StringComparison.Ordinal);
+
+        byte[] ping = Encoding.UTF8.GetBytes("PING_BRIDGE");
+        await callerStream.WriteAsync(ping, serverCts.Token);
+        await callerStream.FlushAsync(serverCts.Token);
+
+        int echoRead = await callerStream.ReadAsync(respBuf, serverCts.Token);
+        Assert.Equal("PING_BRIDGE", Encoding.UTF8.GetString(respBuf, 0, echoRead));
+
+        await upstreamTask;
+
+        bridge.Stop();
+        Assert.False(bridge.IsRunning);
+        Assert.Null(bridge.LocalHttpProxyUrl);
+    }
+
+    [Fact]
+    public void ProcessLauncher_And_FirewallManager_SupportBridgeProxyAndLoopbackLock()
+    {
+        string args = ProcessLauncher.ApplyChromiumHardeningArgs(
+            "chrome.exe",
+            "--new-window",
+            maskLocaleAndWebRtc: true,
+            forceEnglishUi: true,
+            userDataDir: null,
+            proxyServerUrl: "http://127.0.0.1:18444");
+
+        Assert.Contains("--proxy-server=\"http://127.0.0.1:18444\"", args, StringComparison.Ordinal);
+        Assert.Contains("--proxy-bypass-list=\"localhost;127.0.0.1;[::1]\"", args, StringComparison.Ordinal);
+
+        var startInfo = ProcessLauncher.BuildConfiguredStartInfo(
+            @"C:\Program Files\Claude\Claude.exe",
+            "Claude.exe",
+            extraArgs: null,
+            new LaunchEnvironmentOptions(
+                IanaTimezone: "Europe/Amsterdam",
+                MaskLocaleAndWebRtc: true,
+                ForceEnglishBrowserUi: false,
+                IcuTimezoneDir: null,
+                UserDataDir: null,
+                ProxyServerUrl: "http://127.0.0.1:18444"));
+
+        Assert.Equal("http://127.0.0.1:18444", startInfo.Environment["HTTP_PROXY"]);
+        Assert.Equal("http://127.0.0.1:18444", startInfo.Environment["HTTPS_PROXY"]);
+        Assert.Equal("http://127.0.0.1:18444", startInfo.Environment["ALL_PROXY"]);
+        Assert.Contains("127.0.0.1", startInfo.Environment["NO_PROXY"], StringComparison.Ordinal);
+        Assert.Equal("Europe/Amsterdam", startInfo.Environment["TZ"]);
+
+        Assert.True(WindowsFirewallManager.IsOwnedRuleName("IpGuard_BridgeOnly_Claude.exe_0"));
+        Assert.True(WindowsFirewallManager.IsOwnedRuleName("IpGuard_BridgeOnlyV6_Claude.exe"));
+    }
+}

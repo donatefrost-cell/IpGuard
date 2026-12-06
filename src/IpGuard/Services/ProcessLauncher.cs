@@ -12,7 +12,8 @@ public sealed record LaunchEnvironmentOptions(
     bool MaskLocaleAndWebRtc,
     bool ForceEnglishBrowserUi = false,
     string? IcuTimezoneDir = null,
-    string? UserDataDir = null);
+    string? UserDataDir = null,
+    string? ProxyServerUrl = null);
 
 public static partial class ProcessLauncher
 {
@@ -42,7 +43,10 @@ public static partial class ProcessLauncher
         "claude-desktop.exe",
         "ChatGPT.exe",
         "chatgpt-desktop.exe",
-        "Codex.exe"
+        "Codex.exe",
+        "Cursor.exe",
+        "Antigravity.exe",
+        "Code.exe"
     };
 
     private static readonly Dictionary<string, string> KnownMsixAliases = new(StringComparer.OrdinalIgnoreCase)
@@ -326,7 +330,8 @@ public static partial class ProcessLauncher
         string? extraArgs,
         bool maskLocaleAndWebRtc,
         bool forceEnglishUi = false,
-        string? userDataDir = null)
+        string? userDataDir = null,
+        string? proxyServerUrl = null)
     {
         string baseArgs = extraArgs?.Trim() ?? string.Empty;
         if (!IsChromiumOrElectronExe(exeName))
@@ -335,6 +340,15 @@ public static partial class ProcessLauncher
         }
 
         List<string> injected = [];
+        if (!string.IsNullOrWhiteSpace(proxyServerUrl) &&
+            !baseArgs.Contains("--proxy-server=", StringComparison.OrdinalIgnoreCase))
+        {
+            injected.Add($"--proxy-server=\"{proxyServerUrl}\"");
+            if (!baseArgs.Contains("--proxy-bypass-list=", StringComparison.OrdinalIgnoreCase))
+            {
+                injected.Add("--proxy-bypass-list=\"localhost;127.0.0.1;[::1]\"");
+            }
+        }
         if (!string.IsNullOrWhiteSpace(userDataDir) &&
             !baseArgs.Contains("--user-data-dir=", StringComparison.OrdinalIgnoreCase))
         {
@@ -474,7 +488,7 @@ public static partial class ProcessLauncher
     {
         bool mask = envOptions?.MaskLocaleAndWebRtc == true;
         bool forceEn = envOptions?.ForceEnglishBrowserUi == true;
-        string finalArgs = ApplyChromiumHardeningArgs(exeName, extraArgs, mask, forceEn, envOptions?.UserDataDir);
+        string finalArgs = ApplyChromiumHardeningArgs(exeName, extraArgs, mask, forceEn, envOptions?.UserDataDir, envOptions?.ProxyServerUrl);
 
         ProcessStartInfo psi = new()
         {
@@ -507,6 +521,14 @@ public static partial class ProcessLauncher
             {
                 psi.Environment["LANG"] = "en_US.UTF-8";
                 psi.Environment["LC_ALL"] = "en_US.UTF-8";
+            }
+
+            if (!string.IsNullOrWhiteSpace(envOptions.ProxyServerUrl))
+            {
+                psi.Environment["HTTP_PROXY"] = envOptions.ProxyServerUrl;
+                psi.Environment["HTTPS_PROXY"] = envOptions.ProxyServerUrl;
+                psi.Environment["ALL_PROXY"] = envOptions.ProxyServerUrl;
+                psi.Environment["NO_PROXY"] = "localhost,127.0.0.1,::1";
             }
         }
 

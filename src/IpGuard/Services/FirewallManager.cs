@@ -13,6 +13,8 @@ public interface IFirewallManager
     void UnblockApp(string appId);
     void ApplyIsolationRules(GuardedApp app, bool blockIpv6 = true);
     void RemoveIsolationRules(string appId);
+    void ApplyBridgeOnlyRules(GuardedApp app) { }
+    void RemoveBridgeOnlyRules(string appId) { }
     void UnblockAllOwned();
     bool IsBlocked(string appId);
     bool HasActiveIsolationRules(string appId) => false;
@@ -25,7 +27,10 @@ public sealed class WindowsFirewallManager : IFirewallManager
     public const string IsoLanInRulePrefix = "IpGuard_IsoLanIn_";
     public const string IsoIpv6RulePrefix = "IpGuard_IsoIpv6_";
     public const string IsoIpv6InRulePrefix = "IpGuard_IsoIpv6In_";
+    public const string BridgeOnlyRulePrefix = "IpGuard_BridgeOnly_";
+    public const string BridgeOnlyIpv6RulePrefix = "IpGuard_BridgeOnlyV6_";
     public const string RuleGrouping = "IpGuard";
+    public const string NonLoopbackIpv4Ranges = "0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255";
     public const string NonLoopbackIpv6Ranges = "2000::/3,fc00::/7,fe80::/10,ff00::/8";
 
     private const int NetFwRuleDirIn = 1;
@@ -57,6 +62,8 @@ public sealed class WindowsFirewallManager : IFirewallManager
     public static string BuildIsoLanInRuleName(string appId) => $"{IsoLanInRulePrefix}{appId}";
     public static string BuildIsoIpv6RuleName(string appId) => $"{IsoIpv6RulePrefix}{appId}";
     public static string BuildIsoIpv6InRuleName(string appId) => $"{IsoIpv6InRulePrefix}{appId}";
+    public static string BuildBridgeOnlyRuleName(string appId) => $"{BridgeOnlyRulePrefix}{appId}";
+    public static string BuildBridgeOnlyIpv6RuleName(string appId) => $"{BridgeOnlyIpv6RulePrefix}{appId}";
 
     public static bool IsOwnedRuleName(string? name) =>
         !string.IsNullOrWhiteSpace(name) &&
@@ -64,7 +71,9 @@ public sealed class WindowsFirewallManager : IFirewallManager
          name.StartsWith(IsoLanRulePrefix, StringComparison.OrdinalIgnoreCase) ||
          name.StartsWith(IsoLanInRulePrefix, StringComparison.OrdinalIgnoreCase) ||
          name.StartsWith(IsoIpv6RulePrefix, StringComparison.OrdinalIgnoreCase) ||
-         name.StartsWith(IsoIpv6InRulePrefix, StringComparison.OrdinalIgnoreCase));
+         name.StartsWith(IsoIpv6InRulePrefix, StringComparison.OrdinalIgnoreCase) ||
+         name.StartsWith(BridgeOnlyRulePrefix, StringComparison.OrdinalIgnoreCase) ||
+         name.StartsWith(BridgeOnlyIpv6RulePrefix, StringComparison.OrdinalIgnoreCase));
 
     public bool HasActiveIsolationRules(string appId) => IsRuleEnabled(BuildIsoLanRuleName(appId));
 
@@ -263,6 +272,66 @@ public sealed class WindowsFirewallManager : IFirewallManager
         }
     }
 
+    public void ApplyBridgeOnlyRules(GuardedApp app)
+    {
+        ArgumentNullException.ThrowIfNull(app);
+
+        if (IfeoManager.IsProtectedSystemExe(app.ExeName))
+        {
+            throw new InvalidOperationException($"Системный процесс {app.ExeName} защищён от изоляции.");
+        }
+
+        string? exePath = ResolveApplicationPath(app);
+        if (string.IsNullOrWhiteSpace(exePath))
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            dynamic? policy = CreatePolicy();
+            if (policy is null)
+            {
+                return;
+            }
+
+            UpsertBlockRule(
+                policy,
+                BuildBridgeOnlyRuleName(app.Id),
+                $"IpGuard loopback-only IPv4 bridge lock for {app.DisplayName}",
+                exePath,
+                remoteAddresses: NonLoopbackIpv4Ranges,
+                direction: NetFwRuleDirOut);
+            UpsertBlockRule(
+                policy,
+                BuildBridgeOnlyIpv6RuleName(app.Id),
+                $"IpGuard loopback-only IPv6 bridge lock for {app.DisplayName}",
+                exePath,
+                remoteAddresses: NonLoopbackIpv6Ranges,
+                direction: NetFwRuleDirOut);
+        }
+    }
+
+    public void RemoveBridgeOnlyRules(string appId)
+    {
+        if (string.IsNullOrWhiteSpace(appId))
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            dynamic? policy = CreatePolicy();
+            if (policy is null)
+            {
+                return;
+            }
+
+            RemoveRuleByName(policy, BuildBridgeOnlyRuleName(appId));
+            RemoveRuleByName(policy, BuildBridgeOnlyIpv6RuleName(appId));
+        }
+    }
+
     public static string BuildSafeLanBlockRanges(IReadOnlyCollection<IPAddress> activeVpnAddresses)
     {
         List<string> ranges = [];
@@ -320,6 +389,8 @@ public sealed class WindowsFirewallManager : IFirewallManager
             return _cachedVpnAddresses ?? [];
         }
     }
+
+    public static bool HasNonVpnRoutableIpv6Now() => InspectNetworkInterfaces().HasNonVpnRoutableIpv6;
 
     private static bool HasNonVpnRoutableIpv6Cached()
     {

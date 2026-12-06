@@ -11,6 +11,7 @@ public sealed class GuardedApp
     public string? Aumid { get; set; }
     public string? IconPath { get; set; }
     public bool Enabled { get; set; } = true;
+    public bool UseVpsBridge { get; set; }
 
     [JsonIgnore]
     public bool IsMsix => !string.IsNullOrWhiteSpace(Aumid);

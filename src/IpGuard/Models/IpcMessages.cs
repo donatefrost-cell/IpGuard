@@ -41,4 +41,5 @@ public sealed class IpcResponse
     public string? IcuTimezoneDir { get; set; }
     public bool MaskAppGeoAndWebRtc { get; set; }
     public bool ForceEnglishBrowserUi { get; set; }
+    public string? BridgeProxyUrl { get; set; }
 }
