@@ -21,6 +21,7 @@ public partial class MainWindow : Window
         public required string StatusText { get; init; }
         public required System.Windows.Media.Brush StatusBg { get; init; }
         public required System.Windows.Media.Brush StatusFg { get; init; }
+        public Visibility RelaunchTzVisibility { get; init; } = Visibility.Collapsed;
         public ImageSource? IconSource { get; init; }
     }
 
@@ -33,6 +34,7 @@ public partial class MainWindow : Window
         public required string StatusText { get; init; }
         public required System.Windows.Media.Brush StatusBg { get; init; }
         public required System.Windows.Media.Brush StatusFg { get; init; }
+        public Visibility RelaunchTzVisibility { get; init; } = Visibility.Collapsed;
         public ImageSource? IconSource { get; init; }
     }
 
@@ -46,6 +48,13 @@ public partial class MainWindow : Window
     public sealed class VpnDelayChoiceItem
     {
         public required int Seconds { get; init; }
+        public required string Label { get; init; }
+        public override string ToString() => Label;
+    }
+
+    public sealed class AppTimezoneChoiceItem
+    {
+        public required string Iana { get; init; }
         public required string Label { get; init; }
         public override string ToString() => Label;
     }
@@ -117,9 +126,12 @@ public partial class MainWindow : Window
     private bool _trayHintShown;
     private bool _updatingBrowserCombo;
     private bool _updatingVpnDelayCombo;
+    private bool _updatingAppTzCombo;
     private bool _refreshPending;
     private bool _logRefreshPending;
     private bool _browsersBound;
+    private IReadOnlyList<AppLiveTimezoneStatus> _cachedTzStatuses = [];
+    private DateTime _tzStatusesAtUtc = DateTime.MinValue;
     private string? _lastLogSignature;
     private string? _lastAppsSignature;
     private string? _lastVpnSignature;
@@ -184,6 +196,21 @@ public partial class MainWindow : Window
         new() { Seconds = 5, Label = "5 сек" },
         new() { Seconds = 7, Label = "7 сек" },
         new() { Seconds = 10, Label = "10 сек" }
+    ];
+
+    private static readonly AppTimezoneChoiceItem[] DefaultAppTimezoneChoices =
+    [
+        new() { Iana = "", Label = "Авто по VPN" },
+        new() { Iana = "Europe/Amsterdam", Label = "Europe/Amsterdam (Нидерланды)" },
+        new() { Iana = "Europe/Berlin", Label = "Europe/Berlin (Германия)" },
+        new() { Iana = "Europe/London", Label = "Europe/London (Великобритания)" },
+        new() { Iana = "Europe/Paris", Label = "Europe/Paris (Франция)" },
+        new() { Iana = "Europe/Stockholm", Label = "Europe/Stockholm (Швеция)" },
+        new() { Iana = "Europe/Helsinki", Label = "Europe/Helsinki (Финляндия)" },
+        new() { Iana = "America/New_York", Label = "America/New_York (США Восток)" },
+        new() { Iana = "America/Los_Angeles", Label = "America/Los_Angeles (США Запад)" },
+        new() { Iana = "Asia/Singapore", Label = "Asia/Singapore (Сингапур)" },
+        new() { Iana = "Asia/Tokyo", Label = "Asia/Tokyo (Япония)" }
     ];
 
     public MainWindow(GuardDaemon daemon, IfeoManager ifeoManager, IFirewallManager firewallManager, Action exitApplication)
@@ -515,7 +542,6 @@ public partial class MainWindow : Window
         BlockDnsLeaksCheck.IsChecked = cfg.BlockDnsLeaks;
         MaskAppGeoCheck.IsChecked = cfg.MaskAppGeoAndWebRtc;
         ForceEnglishBrowserUiCheck.IsChecked = cfg.ForceEnglishBrowserUi;
-        SyncWindowsTimezoneCheck.IsChecked = cfg.SyncWindowsTimezoneToVpn;
         QuietNotificationsCheck.IsChecked = cfg.QuietNotifications;
         KillOnIpMismatchCheck.IsChecked = cfg.KillRunningOnIpMismatch;
         AutoStartCheck.IsChecked = cfg.StartWithWindows;
@@ -537,11 +563,20 @@ public partial class MainWindow : Window
         if (TabProtectionRadio.IsChecked == true)
         {
             IReadOnlyDictionary<string, DisarmedSession> sessions = _daemon.ActiveSessions;
+            if (DateTime.UtcNow - _tzStatusesAtUtc >= TimeSpan.FromSeconds(5))
+            {
+                _cachedTzStatuses = _daemon.InspectGuardedAppsTimezoneLive();
+                _tzStatusesAtUtc = DateTime.UtcNow;
+            }
+
+            Dictionary<string, AppLiveTimezoneStatus> tzById = _cachedTzStatuses.ToDictionary(s => s.AppId, StringComparer.OrdinalIgnoreCase);
+
             List<GuardedAppRow> appRows = cfg.GuardedApps.Select(a =>
             {
                 string statusText;
                 System.Windows.Media.Brush bg;
                 System.Windows.Media.Brush fg;
+                Visibility relaunchTzVisibility = Visibility.Collapsed;
                 bool fwBlocked = isAdmin && _firewallManager.IsBlocked(a.Id);
 
                 if (!cfg.ProtectionEnabled || !a.Enabled)
@@ -549,6 +584,25 @@ public partial class MainWindow : Window
                     statusText = "Отключено";
                     bg = BrushSlateBg;
                     fg = BrushMutedText;
+                }
+                else if (cfg.MaskAppGeoAndWebRtc &&
+                         tzById.TryGetValue(a.Id, out AppLiveTimezoneStatus? liveTz) &&
+                         liveTz.State != LiveTimezoneMaskState.NotRunning &&
+                         liveTz.State != LiveTimezoneMaskState.AccessDenied)
+                {
+                    if (liveTz.State == LiveTimezoneMaskState.Verified)
+                    {
+                        statusText = $"Открыто • {liveTz.ActualTz}";
+                        bg = BrushGreenBg;
+                        fg = BrushGreenText;
+                    }
+                    else
+                    {
+                        statusText = "Утечка пояса ПК";
+                        bg = BrushRedBg;
+                        fg = BrushRedText;
+                        relaunchTzVisibility = Visibility.Visible;
+                    }
                 }
                 else if (sessions.TryGetValue(a.Id, out DisarmedSession? session))
                 {
@@ -600,11 +654,12 @@ public partial class MainWindow : Window
                     StatusText = statusText,
                     StatusBg = bg,
                     StatusFg = fg,
+                    RelaunchTzVisibility = relaunchTzVisibility,
                     IconSource = AppIconExtractor.GetIcon(a)
                 };
             }).ToList();
 
-            string appsSig = string.Join(";", appRows.Select(r => $"{r.Id}:{r.DisplayName}:{r.Enabled}:{r.StatusText}"));
+            string appsSig = string.Join(";", appRows.Select(r => $"{r.Id}:{r.DisplayName}:{r.Enabled}:{r.StatusText}:{r.RelaunchTzVisibility}"));
             if (!string.Equals(_lastAppsSignature, appsSig, StringComparison.Ordinal))
             {
                 _lastAppsSignature = appsSig;
@@ -615,6 +670,7 @@ public partial class MainWindow : Window
         if (TabVpnIsolationRadio.IsChecked == true)
         {
             RefreshVpnDelayCombo(cfg);
+            RefreshAppTimezoneCombo(cfg);
             RefreshBrowserComboAndLinkBadge(cfg);
             RefreshGeoAndLeakAudit(cfg, isAdmin);
 
@@ -1069,8 +1125,87 @@ public partial class MainWindow : Window
         }
 
         cfg.MaskAppGeoAndWebRtc = desired;
+        _tzStatusesAtUtc = DateTime.MinValue;
         await _daemon.ApplyConfigAsync(cfg);
         RefreshAll();
+    }
+
+    private async void AppTimezoneCombo_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (_updatingAppTzCombo || AppTimezoneCombo.SelectedItem is not AppTimezoneChoiceItem choice)
+        {
+            return;
+        }
+
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        string? desired = string.IsNullOrWhiteSpace(choice.Iana) ? null : choice.Iana.Trim();
+        if (string.Equals(cfg.PinnedAppTimezone, desired, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        cfg.PinnedAppTimezone = desired;
+        _tzStatusesAtUtc = DateTime.MinValue;
+        await _daemon.ApplyConfigAsync(cfg);
+        RefreshAll();
+    }
+
+    private async void RelaunchAppTimezone_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button btn || btn.Tag is not string appId)
+        {
+            return;
+        }
+
+        btn.IsEnabled = false;
+        try
+        {
+            (bool ok, string message) = await _daemon.RelaunchAppWithMaskedTimezoneAsync(appId);
+            _tzStatusesAtUtc = DateTime.MinValue;
+            if (!ok)
+            {
+                System.Windows.MessageBox.Show(
+                    this,
+                    message,
+                    "IpGuard (by frost)",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+        }
+        finally
+        {
+            btn.IsEnabled = true;
+            RefreshAll();
+        }
+    }
+
+    private void RefreshAppTimezoneCombo(GuardConfig cfg)
+    {
+        _updatingAppTzCombo = true;
+        try
+        {
+            List<AppTimezoneChoiceItem> choices = [.. DefaultAppTimezoneChoices];
+            string current = cfg.PinnedAppTimezone?.Trim() ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(current) &&
+                !choices.Any(c => string.Equals(c.Iana, current, StringComparison.OrdinalIgnoreCase)))
+            {
+                choices.Add(new AppTimezoneChoiceItem { Iana = current, Label = current });
+            }
+
+            if (AppTimezoneCombo.ItemsSource is not List<AppTimezoneChoiceItem> existing ||
+                existing.Count != choices.Count ||
+                !existing.Select(x => x.Iana).SequenceEqual(choices.Select(x => x.Iana)))
+            {
+                AppTimezoneCombo.ItemsSource = choices;
+            }
+
+            AppTimezoneCombo.SelectedItem = choices.FirstOrDefault(c =>
+                string.Equals(c.Iana, current, StringComparison.OrdinalIgnoreCase)) ?? choices[0];
+        }
+        finally
+        {
+            _updatingAppTzCombo = false;
+        }
     }
 
     private async void ForceEnglishBrowserUiCheck_Click(object sender, RoutedEventArgs e)
@@ -1079,21 +1214,6 @@ public partial class MainWindow : Window
         GuardConfig cfg = _daemon.ConfigSnapshot;
 
         cfg.ForceEnglishBrowserUi = desired;
-        await _daemon.ApplyConfigAsync(cfg);
-        RefreshAll();
-    }
-
-    private async void SyncWindowsTimezoneCheck_Click(object sender, RoutedEventArgs e)
-    {
-        bool desired = SyncWindowsTimezoneCheck.IsChecked == true;
-        if (desired && !EnsureAdminOrWarn())
-        {
-            SyncWindowsTimezoneCheck.IsChecked = false;
-            return;
-        }
-
-        GuardConfig cfg = _daemon.ConfigSnapshot;
-        cfg.SyncWindowsTimezoneToVpn = desired;
         await _daemon.ApplyConfigAsync(cfg);
         RefreshAll();
     }
@@ -1367,11 +1487,11 @@ public partial class MainWindow : Window
     {
         VpnGeoProfile? geo = _daemon.CurrentVpnGeo;
         string? cc = geo?.CountryCode ?? cfg.LastVpnCountryCode;
-        string? tz = geo?.IanaTimezone ?? cfg.LastVpnIanaTimezone;
+        string? tz = _daemon.GetEffectiveTargetTimezone();
 
-        if (!string.IsNullOrWhiteSpace(cc) && !string.IsNullOrWhiteSpace(tz))
+        if (!string.IsNullOrWhiteSpace(tz))
         {
-            VpnCountryBadgeText.Text = $"{cc} • {tz}";
+            VpnCountryBadgeText.Text = !string.IsNullOrWhiteSpace(cc) ? $"{cc} • {tz}" : tz;
             VpnCountryBadge.Background = BrushGreenBg;
             VpnCountryBadge.BorderBrush = BrushGreenBorder;
             VpnCountryBadgeText.Foreground = BrushGreenText;
@@ -1394,13 +1514,12 @@ public partial class MainWindow : Window
         SetAuditPill(AuditFirewallBox, AuditFirewallText, fwIsoOk ? "LAN/IPv6: Закрыто" : "LAN/IPv6: Ожидает", fwIsoOk);
         SetAuditPill(AuditDnsBox, AuditDnsText, dnsOk ? "DNS SMHNR: Закрыт" : "DNS SMHNR: Выкл", dnsOk);
         SetAuditPill(AuditConsentBox, AuditConsentText, sensorsOk ? "Сенсоры/Geo: Deny" : "Сенсоры/Geo: Выкл", sensorsOk);
-        string tzLabel = cfg.SyncWindowsTimezoneToVpn ? "Пояс OS+App" : "Пояс";
         SetAuditPill(
             AuditTimezoneBox,
             AuditTimezoneText,
             appTzOk && !string.IsNullOrWhiteSpace(tz)
-                ? $"{tzLabel}: {tz}"
-                : (appTzOk ? $"{tzLabel}: В программах" : "Пояс: Выкл"),
+                ? $"Пояс: {tz}"
+                : (appTzOk ? "Пояс: В программах" : "Пояс: Выкл"),
             appTzOk);
     }
 

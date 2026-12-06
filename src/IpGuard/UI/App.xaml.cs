@@ -304,6 +304,13 @@ public partial class App : System.Windows.Application
             hostsSiteBlocker = new HostsSiteBlocker();
         }
 
+        GuardConfig startupCfg = _configStore!.LoadOrCreateDefault();
+        if (startupCfg.SyncWindowsTimezoneToVpn)
+        {
+            startupCfg.SyncWindowsTimezoneToVpn = false;
+            _configStore.Save(startupCfg);
+        }
+
         _daemon = new GuardDaemon(
             _configStore!,
             _ipChecker,

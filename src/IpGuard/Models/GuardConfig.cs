@@ -16,6 +16,7 @@ public sealed class GuardConfig
     public bool RequirePinForVpnAction { get; set; } = true;
     public bool BlockDnsLeaks { get; set; } = true;
     public bool MaskAppGeoAndWebRtc { get; set; } = true;
+    public string? PinnedAppTimezone { get; set; }
     public bool ForceEnglishBrowserUi { get; set; }
     public bool SyncWindowsTimezoneToVpn { get; set; }
     public bool QuietNotifications { get; set; }

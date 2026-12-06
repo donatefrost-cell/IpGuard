@@ -470,6 +470,7 @@
                                                 <ColumnDefinition Width="Auto"/>
                                                 <ColumnDefinition Width="Auto"/>
                                                 <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
 
                                             <Border Grid.Column="0"
@@ -520,14 +521,25 @@
                                                     CornerRadius="8"
                                                     Padding="10,4"
                                                     VerticalAlignment="Center"
-                                                    Margin="0,0,14,0">
+                                                    Margin="0,0,10,0">
                                                 <TextBlock Text="{Binding StatusText}"
                                                            Foreground="{Binding StatusFg}"
                                                            FontSize="11.5"
                                                            FontWeight="SemiBold"/>
                                             </Border>
 
-                                            <CheckBox Grid.Column="3"
+                                            <Button Grid.Column="3"
+                                                    Content="↻ Пояс VPN"
+                                                    Style="{StaticResource GhostButton}"
+                                                    Padding="8,4"
+                                                    FontSize="11"
+                                                    Margin="0,0,10,0"
+                                                    Tag="{Binding Id}"
+                                                    Visibility="{Binding RelaunchTzVisibility}"
+                                                    ToolTip="Перезапустить только это приложение с поясом VPN (часы Windows не меняются)"
+                                                    Click="RelaunchAppTimezone_Click"/>
+
+                                            <CheckBox Grid.Column="4"
                                                       Style="{StaticResource ToggleSwitchCheckBox}"
                                                       IsChecked="{Binding Enabled, Mode=OneWay}"
                                                       Tag="{Binding Id}"
@@ -535,7 +547,7 @@
                                                       VerticalAlignment="Center"
                                                       Margin="0,0,10,0"/>
 
-                                            <Button Grid.Column="4"
+                                            <Button Grid.Column="5"
                                                     Content="Удалить"
                                                     Style="{StaticResource DangerButton}"
                                                     Padding="10,5"
@@ -669,6 +681,7 @@
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto"/>
                                                 <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
                                                 <ColumnDefinition Width="Auto"/>
                                                 <ColumnDefinition Width="Auto"/>
                                                 <ColumnDefinition Width="Auto"/>
@@ -962,16 +975,29 @@
                                           Content="Пояс (ICU + TZ) и WebRTC в программах"
                                           Margin="0,0,0,6"
                                           Click="MaskAppGeoCheck_Click"/>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="8"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0"
+                                               Text="Пояс для программ:"
+                                               Foreground="{StaticResource TextSecondaryBrush}"
+                                               FontSize="11.5"
+                                               VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="AppTimezoneCombo"
+                                              Grid.Column="2"
+                                              Style="{StaticResource DarkComboBox}"
+                                              Width="210"
+                                              Height="28"
+                                              SelectionChanged="AppTimezoneCombo_SelectionChanged"/>
+                                </Grid>
                                 <CheckBox x:Name="ForceEnglishBrowserUiCheck"
                                           Style="{StaticResource ToggleSwitchCheckBox}"
                                           Content="Английский интерфейс браузеров (--lang=en-US)"
                                           Margin="0,0,0,6"
                                           Click="ForceEnglishBrowserUiCheck_Click"/>
-                                <CheckBox x:Name="SyncWindowsTimezoneCheck"
-                                          Style="{StaticResource ToggleSwitchCheckBox}"
-                                          Content="Пояс Windows = VPN (для долгих сессий ИИ)"
-                                          Margin="0,0,0,6"
-                                          Click="SyncWindowsTimezoneCheck_Click"/>
                                 <CheckBox x:Name="QuietNotificationsCheck"
                                           Style="{StaticResource ToggleSwitchCheckBox}"
                                           Content="Тихий режим (только критические уведомления)"
@@ -984,7 +1010,7 @@
                                     CornerRadius="9"
                                     Padding="10,8"
                                     VerticalAlignment="Top">
-                                <TextBlock Text="По умолчанию системные часы Windows не меняются (пояс подменяется внутри программ). Для долгих сессий ИИ можно временно синхронизировать пояс Windows с VPN — при отключении или выходе он вернётся сам. Доступны: VPN, Localhost/MCP, файлы, фото, камера и микрофон."
+                                <TextBlock Text="Часы и пояс Windows не меняются. Выбранные программы (Claude, ChatGPT, чистый браузер) получают пояс VPN внутри своего процесса — IpGuard проверяет это вживую и предупреждает об утечке. Доступны: VPN, Localhost/MCP, файлы, камера и микрофон."
                                            Foreground="#D1FAE5"
                                            Opacity="0.9"
                                            FontSize="10.8"

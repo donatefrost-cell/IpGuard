@@ -1681,7 +1681,7 @@ public sealed class GuardDaemonTests : IDisposable
         Assert.True(daemon.ConfigSnapshot.QuietNotifications);
 
         var auditWithUnguarded = await daemon.RunFullSecurityAuditAsync();
-        Assert.Equal(8, auditWithUnguarded.TotalCount);
+        Assert.Equal(9, auditWithUnguarded.TotalCount);
         Assert.Contains("ChatGPT.exe", auditWithUnguarded.Summary);
         Assert.Contains("добавьте в список и перезапустите", auditWithUnguarded.Summary);
 

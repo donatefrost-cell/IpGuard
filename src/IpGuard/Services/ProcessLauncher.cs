@@ -448,6 +448,24 @@ public static partial class ProcessLauncher
         return null;
     }
 
+    internal static string ResolveWorkingDirectory(string executablePath)
+    {
+        if (!string.IsNullOrWhiteSpace(executablePath) &&
+            (executablePath.Contains(@"\Microsoft\WindowsApps", StringComparison.OrdinalIgnoreCase) ||
+             executablePath.Contains("/Microsoft/WindowsApps", StringComparison.OrdinalIgnoreCase)))
+        {
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrWhiteSpace(profile) && Directory.Exists(profile))
+            {
+                return profile;
+            }
+
+            return AppContext.BaseDirectory;
+        }
+
+        return Path.GetDirectoryName(executablePath) ?? Environment.CurrentDirectory;
+    }
+
     internal static ProcessStartInfo BuildConfiguredStartInfo(
         string executablePath,
         string exeName,
@@ -462,7 +480,7 @@ public static partial class ProcessLauncher
         {
             FileName = executablePath,
             Arguments = finalArgs,
-            WorkingDirectory = Path.GetDirectoryName(executablePath) ?? Environment.CurrentDirectory,
+            WorkingDirectory = ResolveWorkingDirectory(executablePath),
             UseShellExecute = false
         };
 

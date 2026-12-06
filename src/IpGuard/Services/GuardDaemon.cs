@@ -257,6 +257,7 @@ public sealed class GuardDaemon : IDisposable
     private readonly AutostartBlocker _autostartBlocker;
     private readonly PrivacyIsolationManager _privacyIsolationManager;
     private readonly SystemGeoShield _systemGeoShield;
+    private readonly IProcessEnvironmentInspector _processEnvInspector;
     private readonly Func<string, CancellationToken, Task<VpnGeoProfile?>> _geoLookup;
     private readonly Func<bool> _hasActiveVpnTunnel;
     private readonly Action? _trayGhostSweeper;
@@ -276,6 +277,7 @@ public sealed class GuardDaemon : IDisposable
     private readonly Dictionary<string, DateTime> _lastSiteIpVerifiedByDomainUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _lastAllowedSiteLogUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _lastAllowedSiteToastUtc = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, LiveTimezoneMaskState> _lastTzLeakStates = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<ActivityLogEntry> _logs = [];
     private readonly CancellationTokenSource _cts = new();
 
@@ -289,6 +291,7 @@ public sealed class GuardDaemon : IDisposable
     private DateTime _lastSiteIpBlockedCheckedUtc = DateTime.MinValue;
     private DateTime _lastAutostartSweepUtc = DateTime.MinValue;
     private DateTime _lastAnySiteToastUtc = DateTime.MinValue;
+    private DateTime _lastTzWatchdogUtc = DateTime.MinValue;
     private long _lastVpnTunnelCheckTicks;
     private bool _cachedHasVpnTunnel;
     private bool _wasAllowedOnLastCheck;
@@ -378,7 +381,8 @@ public sealed class GuardDaemon : IDisposable
         Func<string, CancellationToken, Task<VpnGeoProfile?>>? geoLookup = null,
         Func<bool>? hasActiveVpnTunnel = null,
         SiteGuardProxy? siteGuardProxy = null,
-        HostsSiteBlocker? hostsSiteBlocker = null)
+        HostsSiteBlocker? hostsSiteBlocker = null,
+        IProcessEnvironmentInspector? processEnvInspector = null)
     {
         _configStore = configStore ?? throw new ArgumentNullException(nameof(configStore));
         _ipChecker = ipChecker ?? throw new ArgumentNullException(nameof(ipChecker));
@@ -389,6 +393,9 @@ public sealed class GuardDaemon : IDisposable
         _autostartBlocker = autostartBlocker ?? new AutostartBlocker();
         _privacyIsolationManager = privacyIsolationManager ?? new PrivacyIsolationManager();
         _systemGeoShield = systemGeoShield ?? new SystemGeoShield();
+        _processEnvInspector = processEnvInspector ?? (processInspector is null or WindowsProcessInspector
+            ? new WindowsProcessEnvironmentInspector()
+            : NullProcessEnvironmentInspector.Instance);
         _geoLookup = geoLookup ?? GeoIpLookup.LookupAsync;
         _hasActiveVpnTunnel = hasActiveVpnTunnel ?? (() => WindowsFirewallManager.DiscoverActiveVpnAddresses().Count > 0);
         _siteGuardProxy = siteGuardProxy;
@@ -538,7 +545,7 @@ public sealed class GuardDaemon : IDisposable
         _pollTimer = new Timer(_ => _ = OnTimerAsync(), null, 600, Timeout.Infinite);
 
         _ = EnsureIcuTimezoneDirIfMasked(
-            CurrentVpnGeo?.IanaTimezone ?? ConfigSnapshot.LastVpnIanaTimezone,
+            GetEffectiveTargetTimezone(),
             ConfigSnapshot.MaskAppGeoAndWebRtc);
 
         await RefreshIpNowAsync().ConfigureAwait(false);
@@ -962,7 +969,7 @@ public sealed class GuardDaemon : IDisposable
         bool ipOk = check.Success && IsIpAllowed(check.DetectedIp);
 
         VpnGeoProfile? geo = CurrentVpnGeo;
-        string? tz = geo?.IanaTimezone ?? snap.LastVpnIanaTimezone;
+        string? tz = GetEffectiveTargetTimezone();
         string? cc = geo?.CountryCode ?? snap.LastVpnCountryCode;
         string? icuDir = EnsureIcuTimezoneDirIfMasked(tz, snap.MaskAppGeoAndWebRtc);
         bool icuOk = snap.MaskAppGeoAndWebRtc &&
@@ -1025,7 +1032,23 @@ public sealed class GuardDaemon : IDisposable
         }
         bool noUnguardedAi = unguardedAi.Count == 0;
 
-        bool[] checks = [isAdmin, ipOk, icuOk, dnsOk, fwIsoOk, siteGuardOk, routingOk, noUnguardedAi];
+        IReadOnlyList<AppLiveTimezoneStatus> liveStatuses = InspectGuardedAppsTimezoneLive();
+        List<AppLiveTimezoneStatus> tzLeaks = liveStatuses
+            .Where(s => s.State is LiveTimezoneMaskState.UnmaskedLeak or LiveTimezoneMaskState.StaleTimezone)
+            .ToList();
+        List<AppLiveTimezoneStatus> tzVerified = liveStatuses
+            .Where(s => s.State == LiveTimezoneMaskState.Verified)
+            .ToList();
+        bool liveTzOk = !snap.MaskAppGeoAndWebRtc || tzLeaks.Count == 0;
+        string liveTzText = !snap.MaskAppGeoAndWebRtc
+            ? "подмена TZ/ICU отключена в настройках"
+            : tzLeaks.Count > 0
+                ? $"{string.Join(", ", tzLeaks.Select(l => l.ExeName))} — утечка пояса ПК — нажмите «↻ Пояс VPN» в списке приложений"
+                : tzVerified.Count > 0
+                    ? string.Join(", ", tzVerified.Select(v => $"{v.ExeName} -> {v.ActualTz}"))
+                    : $"программы не запущены (при старте получат {tz ?? "пояс VPN"})";
+
+        bool[] checks = [isAdmin, ipOk, icuOk, dnsOk, fwIsoOk, siteGuardOk, routingOk, noUnguardedAi, liveTzOk];
         int passed = checks.Count(c => c);
         int total = checks.Length;
 
@@ -1035,14 +1058,122 @@ public sealed class GuardDaemon : IDisposable
             $"Результат аудита: {passed} / {total}\n\n" +
             $"{(isAdmin ? "[OK]" : "[!!]")} 1. Права администратора: {(isAdmin ? "есть (IFEO и Firewall активны)" : "НЕТ — запустите от имени администратора")}\n" +
             $"{(ipOk ? "[OK]" : "[!!]")} 2. Внешний IP и GeoIP: {ipDisplay} ({(string.IsNullOrWhiteSpace(cc) ? "?" : cc)}, {(ipOk ? "совпадает" : "НЕ совпадает")})\n" +
-            $"{(icuOk ? "[OK]" : "[!!]")} 3. Часовой пояс: {(icuOk ? $"ICU={tz}" : "ICU не готов")}, Windows TZ={(snap.SyncWindowsTimezoneToVpn ? "синхр. с VPN" : "не меняется")}\n" +
+            $"{(icuOk ? "[OK]" : "[!!]")} 3. Часовой пояс: {(icuOk ? $"ICU={tz}" : "ICU не готов")}, Windows TZ: не меняется\n" +
             $"{(dnsOk ? "[OK]" : "[!!]")} 4. DNS SMHNR-щит Windows: {(dnsOk ? "включён" : "выключен")}\n" +
             $"{(fwIsoOk ? "[OK]" : "[!!]")} 5. Firewall-изоляция (LAN/IPv6): {isoCount} из {enabledApps.Count} приложений\n" +
             $"{(siteGuardOk ? "[OK]" : "[!!]")} 6. Щит сайтов: {(pacHttpOk ? $"127.0.0.1:{port} OK" : "прокси выкл")}, Hosts={(IsHostsSiteBlockerActive ? "блок" : "открыто")}, папок без Яндекса={yandexBlockedFolders}\n" +
             $"{(routingOk ? "[OK]" : "[!!]")} 7. Маршрутизация ссылок: {(isDefaultHandler ? "IpGuard по умолчанию" : "НЕ по умолчанию")}, чистый={cleanName}, профиль={(cleanProfileExists ? "создан" : "будет создан при первом запуске")}, программ={snap.CleanBrowserSourceApps.Count}\n" +
-            $"{(noUnguardedAi ? "[OK]" : "[!!]")} 8. Запущенные ИИ без защиты: {(noUnguardedAi ? "не обнаружены" : $"{string.Join(", ", unguardedAi)} — добавьте в список и перезапустите!")}";
+            $"{(noUnguardedAi ? "[OK]" : "[!!]")} 8. Запущенные ИИ без защиты: {(noUnguardedAi ? "не обнаружены" : $"{string.Join(", ", unguardedAi)} — добавьте в список и перезапустите!")}\n" +
+            $"{(liveTzOk ? "[OK]" : "[!!]")} 9. Пояс внутри программ (PEB): {liveTzText}";
 
         return (passed == total, passed, total, summary);
+    }
+
+    public static string? ResolveTargetTimezone(GuardConfig cfg, VpnGeoProfile? geo)
+    {
+        ArgumentNullException.ThrowIfNull(cfg);
+        if (IcuTimezoneOverride.IsValidIanaTimezone(cfg.PinnedAppTimezone))
+        {
+            return cfg.PinnedAppTimezone!.Trim();
+        }
+
+        return geo?.IanaTimezone ?? cfg.LastVpnIanaTimezone;
+    }
+
+    public string? GetEffectiveTargetTimezone()
+    {
+        lock (_stateLock)
+        {
+            return ResolveTargetTimezone(_config, CurrentVpnGeo);
+        }
+    }
+
+    public IReadOnlyList<AppLiveTimezoneStatus> InspectGuardedAppsTimezoneLive()
+    {
+        List<GuardedApp> chromiumApps;
+        string? expectedTz;
+        string? expectedIcu;
+        lock (_stateLock)
+        {
+            expectedTz = ResolveTargetTimezone(_config, CurrentVpnGeo);
+            expectedIcu = EnsureIcuTimezoneDirIfMasked(expectedTz, _config.MaskAppGeoAndWebRtc);
+            chromiumApps = _config.GuardedApps
+                .Where(a => a.Enabled && ProcessLauncher.IsChromiumOrElectronExe(a.ExeName))
+                .Select(CloneApp)
+                .ToList();
+        }
+
+        List<AppLiveTimezoneStatus> statuses = new(chromiumApps.Count);
+        foreach (GuardedApp app in chromiumApps)
+        {
+            statuses.Add(_processEnvInspector.InspectProcessTimezone(app, expectedTz, expectedIcu));
+        }
+
+        return statuses;
+    }
+
+    public async Task<(bool Ok, string Message)> RelaunchAppWithMaskedTimezoneAsync(string appId, CancellationToken ct = default)
+    {
+        GuardConfig snap = ConfigSnapshot;
+        GuardedApp? target = snap.GuardedApps.FirstOrDefault(a =>
+            string.Equals(a.Id, appId, StringComparison.OrdinalIgnoreCase));
+        if (target is null)
+        {
+            return (false, "Приложение не найдено в списке IpGuard.");
+        }
+
+        string? tz = GetEffectiveTargetTimezone();
+        if (string.IsNullOrWhiteSpace(tz))
+        {
+            return (false, "Пояс VPN ещё не определён — выберите пояс во вкладке «VPN-щит и изоляция».");
+        }
+
+        if (snap.ProtectionEnabled)
+        {
+            IpCheckResult check = await RefreshIpNowAsync(ct).ConfigureAwait(false);
+            if (!check.Success || !IsIpAllowed(check.DetectedIp))
+            {
+                string reason = check.Success
+                    ? $"Текущий IP ({check.DetectedIp}) не совпадает с разрешённым VPS IP."
+                    : check.ErrorMessage ?? "Не удалось подтвердить внешний IP.";
+                return (false, $"Перезапуск отклонён: {reason}");
+            }
+        }
+
+        GuardedApp launchedApp;
+        bool maskGeo;
+        bool forceEn;
+        lock (_stateLock)
+        {
+            GuardedApp? liveApp = _config.GuardedApps.FirstOrDefault(a =>
+                string.Equals(a.Id, appId, StringComparison.OrdinalIgnoreCase)) ?? target;
+            launchedApp = CloneApp(liveApp);
+            maskGeo = _config.MaskAppGeoAndWebRtc;
+            forceEn = _config.ForceEnglishBrowserUi;
+
+            _ = _processInspector.TerminateProcesses(liveApp.ExeName);
+            DisarmSessionLocked(liveApp, bypassPinOnce: false, isWindowRestore: false);
+            TryUnblockApp(liveApp.Id);
+            _lastTzLeakStates.Remove(liveApp.Id);
+        }
+
+        await Task.Delay(700, ct).ConfigureAwait(false);
+
+        string? icuDir = EnsureIcuTimezoneDirIfMasked(tz, maskGeo);
+        LaunchEnvironmentOptions envOpts = new(tz, maskGeo, forceEn, icuDir);
+        bool launched = ProcessLauncher.Launch(launchedApp, launchedApp.ExecutablePath, string.Empty, out string? error, envOpts);
+
+        if (launched)
+        {
+            Log(ActivityLevel.Allow, $"{launchedApp.DisplayName}: перезапущен с поясом {tz} (часы Windows не менялись).");
+            StateChanged?.Invoke();
+            return (true, $"{launchedApp.DisplayName} перезапущен с поясом {tz}.");
+        }
+
+        string failMsg = error ?? $"Не удалось запустить {launchedApp.DisplayName}.";
+        Log(ActivityLevel.Warn, $"{launchedApp.DisplayName}: {failMsg}");
+        StateChanged?.Invoke();
+        return (false, failMsg);
     }
 
     public void ShutdownSiteGuard()
@@ -1386,7 +1517,7 @@ public sealed class GuardDaemon : IDisposable
 
         if (!snap.ProtectionEnabled)
         {
-            string? activeTz = CurrentVpnGeo?.IanaTimezone ?? snap.LastVpnIanaTimezone;
+            string? activeTz = GetEffectiveTargetTimezone();
             return new IpcResponse
             {
                 Ok = true,
@@ -1430,7 +1561,7 @@ public sealed class GuardDaemon : IDisposable
             DisarmBrowserForLinkIfGuardedLocked(browserPath, bypassPinOnce: true);
             Log(ActivityLevel.Warn, $"Одноразовый переход по ссылке по коду: {url}");
             StateChanged?.Invoke();
-            string? activeTz = CurrentVpnGeo?.IanaTimezone ?? snap.LastVpnIanaTimezone;
+            string? activeTz = GetEffectiveTargetTimezone();
             return new IpcResponse
             {
                 Ok = true,
@@ -1454,7 +1585,7 @@ public sealed class GuardDaemon : IDisposable
             if (check.Success && IsIpAllowedLocked(check.DetectedIp))
             {
                 DisarmBrowserForLinkIfGuardedLocked(browserPath, bypassPinOnce: false);
-                string? activeTz = CurrentVpnGeo?.IanaTimezone ?? _config.LastVpnIanaTimezone;
+                string? activeTz = GetEffectiveTargetTimezone();
                 Log(ActivityLevel.Allow, $"Разрешён переход по ссылке (IP {check.DetectedIp} подтверждён).");
                 StateChanged?.Invoke();
                 return new IpcResponse
@@ -1679,7 +1810,7 @@ public sealed class GuardDaemon : IDisposable
             if (!_config.ProtectionEnabled || !app.Enabled)
             {
                 DisarmSessionLocked(app, bypassPinOnce: false, isWindowRestore);
-                return AllowedResponse(app, LastIpCheck?.DetectedIp, _config.ProtectionEnabled, _config.AllowedIps, _config.LastVpnIanaTimezone, _config.MaskAppGeoAndWebRtc, _config.ForceEnglishBrowserUi);
+                return AllowedResponse(app, LastIpCheck?.DetectedIp, _config.ProtectionEnabled, _config.AllowedIps, ResolveTargetTimezone(_config, CurrentVpnGeo), _config.MaskAppGeoAndWebRtc, _config.ForceEnglishBrowserUi);
             }
 
             appSnapshot = CloneApp(app);
@@ -1688,7 +1819,7 @@ public sealed class GuardDaemon : IDisposable
             pinHash = _config.PinHash;
             pinSalt = _config.PinSalt;
             expectedIps = [.. _config.AllowedIps];
-            vpnTz = _config.LastVpnIanaTimezone;
+            vpnTz = ResolveTargetTimezone(_config, CurrentVpnGeo);
             maskGeo = _config.MaskAppGeoAndWebRtc;
             forceEnUi = _config.ForceEnglishBrowserUi;
         }
@@ -1755,7 +1886,7 @@ public sealed class GuardDaemon : IDisposable
 
                 DisarmSessionLocked(liveApp, bypassPinOnce: false, isWindowRestore);
                 string actionWord = isWindowRestore ? "возврат из фона" : "запуск";
-                string? activeTz = CurrentVpnGeo?.IanaTimezone ?? _config.LastVpnIanaTimezone;
+                string? activeTz = ResolveTargetTimezone(_config, CurrentVpnGeo);
                 Log(ActivityLevel.Allow, $"Разрешён {actionWord} {liveApp.DisplayName} (IP {check.DetectedIp} подтверждён).");
                 StateChanged?.Invoke();
                 return AllowedResponse(liveApp, check.DetectedIp, _config.ProtectionEnabled, _config.AllowedIps, activeTz, _config.MaskAppGeoAndWebRtc, _config.ForceEnglishBrowserUi);
@@ -2188,6 +2319,44 @@ public sealed class GuardDaemon : IDisposable
                 || (now - _lastIdleIpCheckUtc >= TimeSpan.FromSeconds(30));
         }
 
+        bool runTzWatchdog = false;
+        lock (_stateLock)
+        {
+            DateTime nowWatch = _utcNow();
+            if (_config.ProtectionEnabled &&
+                _config.MaskAppGeoAndWebRtc &&
+                runningGuarded.Count > 0 &&
+                nowWatch - _lastTzWatchdogUtc >= TimeSpan.FromSeconds(30))
+            {
+                _lastTzWatchdogUtc = nowWatch;
+                runTzWatchdog = true;
+            }
+        }
+
+        if (runTzWatchdog)
+        {
+            IReadOnlyList<AppLiveTimezoneStatus> liveTz = InspectGuardedAppsTimezoneLive();
+            lock (_stateLock)
+            {
+                foreach (AppLiveTimezoneStatus st in liveTz)
+                {
+                    if (st.State is LiveTimezoneMaskState.UnmaskedLeak or LiveTimezoneMaskState.StaleTimezone)
+                    {
+                        if (!_lastTzLeakStates.TryGetValue(st.AppId, out LiveTimezoneMaskState prev) || prev != st.State)
+                        {
+                            _lastTzLeakStates[st.AppId] = st.State;
+                            Log(ActivityLevel.Warn, $"{st.DisplayName}: программа видит пояс ПК, а не VPN — нажмите «↻ Пояс VPN».");
+                            stateChanged = true;
+                        }
+                    }
+                    else if (_lastTzLeakStates.Remove(st.AppId))
+                    {
+                        stateChanged = true;
+                    }
+                }
+            }
+        }
+
         if (needIpCheck)
         {
             IpCheckResult check = await RefreshIpNowAsync(_cts.Token).ConfigureAwait(false);
@@ -2341,9 +2510,10 @@ public sealed class GuardDaemon : IDisposable
 
             _config = CloneConfig(updatedConfig);
             _lastSiteIpBlockedCheckedUtc = DateTime.MinValue;
+            _lastTzLeakStates.Clear();
             _configStore.Save(_config);
             _ = EnsureIcuTimezoneDirIfMasked(
-                CurrentVpnGeo?.IanaTimezone ?? _config.LastVpnIanaTimezone,
+                ResolveTargetTimezone(_config, CurrentVpnGeo),
                 _config.MaskAppGeoAndWebRtc);
 
             if (_config.ProtectionEnabled && _config.CloseProcessOnTrayHide)
@@ -3121,7 +3291,7 @@ public sealed class GuardDaemon : IDisposable
                 bool maskGeo;
                 lock (_stateLock)
                 {
-                    resumeTz = CurrentVpnGeo?.IanaTimezone ?? _config.LastVpnIanaTimezone;
+                    resumeTz = ResolveTargetTimezone(_config, CurrentVpnGeo);
                     maskGeo = _config.MaskAppGeoAndWebRtc;
                 }
                 _ = EnsureIcuTimezoneDirIfMasked(resumeTz, maskGeo);
@@ -3249,6 +3419,7 @@ public sealed class GuardDaemon : IDisposable
             RequirePinForVpnAction = src.RequirePinForVpnAction,
             BlockDnsLeaks = src.BlockDnsLeaks,
             MaskAppGeoAndWebRtc = src.MaskAppGeoAndWebRtc,
+            PinnedAppTimezone = src.PinnedAppTimezone,
             ForceEnglishBrowserUi = src.ForceEnglishBrowserUi,
             SyncWindowsTimezoneToVpn = src.SyncWindowsTimezoneToVpn,
             QuietNotifications = src.QuietNotifications,

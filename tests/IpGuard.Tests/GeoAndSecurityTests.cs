@@ -460,6 +460,170 @@ public sealed class GeoAndSecurityTests : IDisposable
         Assert.Null(daemon.ConfigSnapshot.OriginalWindowsTimezoneId);
     }
 
+    private sealed class FakeProcessEnvironmentInspector : IProcessEnvironmentInspector
+    {
+        public Dictionary<string, LiveTimezoneMaskState> StatesByAppId { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public AppLiveTimezoneStatus InspectProcessTimezone(GuardedApp app, string? expectedIanaTz, string? expectedIcuDir)
+        {
+            LiveTimezoneMaskState state = StatesByAppId.TryGetValue(app.Id, out LiveTimezoneMaskState configured)
+                ? configured
+                : LiveTimezoneMaskState.NotRunning;
+            string? actualTz = state switch
+            {
+                LiveTimezoneMaskState.Verified => expectedIanaTz,
+                LiveTimezoneMaskState.StaleTimezone => "Europe/Moscow",
+                _ => null
+            };
+            return new AppLiveTimezoneStatus(
+                app.Id,
+                app.DisplayName,
+                app.ExeName,
+                state,
+                actualTz,
+                expectedIanaTz,
+                state == LiveTimezoneMaskState.Verified,
+                state == LiveTimezoneMaskState.NotRunning ? 0 : 1);
+        }
+    }
+
+    [Fact]
+    public void ParseUnicodeEnvironmentBlock_ExtractsWantedKeysCaseInsensitively_AndStopsAtDoubleNul()
+    {
+        string raw = "PATH=C:\\Windows\0tz=Europe/Amsterdam\0Icu_Timezone_Files_Dir=C:\\ProgramData\\IpGuardTz\\Europe_Amsterdam\0\0IGNORED_AFTER=foo\0TZ=Wrong/Zone\0\0";
+        HashSet<string> wanted = new(StringComparer.OrdinalIgnoreCase) { "TZ", "ICU_TIMEZONE_FILES_DIR" };
+
+        Dictionary<string, string> parsed = WindowsProcessEnvironmentInspector.ParseUnicodeEnvironmentBlock(raw.AsSpan(), wanted);
+
+        Assert.Equal(2, parsed.Count);
+        Assert.Equal("Europe/Amsterdam", parsed["TZ"]);
+        Assert.Equal(@"C:\ProgramData\IpGuardTz\Europe_Amsterdam", parsed["ICU_TIMEZONE_FILES_DIR"]);
+        Assert.False(parsed.ContainsKey("PATH"));
+    }
+
+    [Fact]
+    public void WindowsProcessEnvironmentInspector_ReadsRealPebTimezoneFromSpawnedProcess()
+    {
+        if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
+        {
+            return;
+        }
+
+        System.Diagnostics.ProcessStartInfo psi = new()
+        {
+            FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "PING.EXE"),
+            Arguments = "-n 6 127.0.0.1",
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        psi.Environment["TZ"] = "Europe/Amsterdam";
+        psi.Environment["ICU_TIMEZONE_FILES_DIR"] = @"C:\x\Europe_Amsterdam";
+
+        using System.Diagnostics.Process? proc = System.Diagnostics.Process.Start(psi);
+        Assert.NotNull(proc);
+        try
+        {
+            HashSet<string> wanted = new(StringComparer.OrdinalIgnoreCase) { "TZ", "ICU_TIMEZONE_FILES_DIR" };
+            Dictionary<string, string>? env = WindowsProcessEnvironmentInspector.TryReadProcessEnvVars(proc!.Id, wanted);
+
+            Assert.NotNull(env);
+            Assert.Equal("Europe/Amsterdam", env!["TZ"]);
+            Assert.Equal(@"C:\x\Europe_Amsterdam", env["ICU_TIMEZONE_FILES_DIR"]);
+        }
+        finally
+        {
+            try
+            {
+                if (!proc!.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+                // Ignore cleanup races.
+            }
+        }
+    }
+
+    [Fact]
+    public void ProcessLauncher_ResolveWorkingDirectory_UsesUserProfileForWindowsApps()
+    {
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string aliasPath = Path.Combine(localAppData, "Microsoft", "WindowsApps", "claude-desktop.exe");
+        string expectedProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+        if (Directory.Exists(expectedProfile))
+        {
+            Assert.Equal(expectedProfile, ProcessLauncher.ResolveWorkingDirectory(aliasPath));
+        }
+
+        Assert.Equal(@"C:\Program Files\Foo", ProcessLauncher.ResolveWorkingDirectory(@"C:\Program Files\Foo\foo.exe"));
+    }
+
+    [Fact]
+    public void GuardDaemon_ResolveTargetTimezone_PrefersValidPinnedOverGeoAndFallback()
+    {
+        VpnGeoProfile geo = new("203.0.113.10", "DE", "Germany", "Europe/Berlin", "W. Europe Standard Time", "94");
+        GuardConfig cfg = new()
+        {
+            PinnedAppTimezone = "Europe/Amsterdam",
+            LastVpnIanaTimezone = "Europe/London"
+        };
+
+        Assert.Equal("Europe/Amsterdam", GuardDaemon.ResolveTargetTimezone(cfg, geo));
+
+        cfg.PinnedAppTimezone = "../x";
+        Assert.Equal("Europe/Berlin", GuardDaemon.ResolveTargetTimezone(cfg, geo));
+
+        Assert.Equal("Europe/London", GuardDaemon.ResolveTargetTimezone(cfg, geo: null));
+    }
+
+    [Fact]
+    public async Task GuardDaemon_LiveTimezoneInspector_ReportsLeaksAndPassesWhenVerified()
+    {
+        Directory.CreateDirectory(_tempDir);
+        ConfigStore store = new(_tempDir);
+        GuardedApp claude = new() { Id = "c1", DisplayName = "Claude", ExeName = "Claude.exe", Enabled = true };
+        store.Save(new GuardConfig
+        {
+            AllowedIps = ["203.0.113.10"],
+            ProtectionEnabled = true,
+            SiteGuardEnabled = true,
+            MaskAppGeoAndWebRtc = true,
+            PinnedAppTimezone = "Europe/Amsterdam",
+            GuardedApps = [claude]
+        });
+
+        FakeProcessEnvironmentInspector envInspector = new();
+        envInspector.StatesByAppId["c1"] = LiveTimezoneMaskState.UnmaskedLeak;
+        FakeIpChecker ip = new() { NextResult = IpCheckResult.Ok("203.0.113.10", "mock", 5) };
+
+        using GuardDaemon daemon = new(
+            store, ip, new IfeoManager(new FakeIfeoRegistry()), new FakeProcessInspector(),
+            @"C:\IpGuard\IpGuard.exe", () => DateTime.UtcNow, TimeSpan.FromSeconds(3),
+            new FakeFirewallManager(), new FakeWindowInspector(),
+            geoLookup: (_, _) => Task.FromResult<VpnGeoProfile?>(new VpnGeoProfile(
+                "203.0.113.10", "NL", "Netherlands", "Europe/Amsterdam", "W. Europe Standard Time", "176")),
+            hasActiveVpnTunnel: () => true,
+            processEnvInspector: envInspector);
+
+        IReadOnlyList<AppLiveTimezoneStatus> leakLive = daemon.InspectGuardedAppsTimezoneLive();
+        Assert.Single(leakLive);
+        Assert.Equal(LiveTimezoneMaskState.UnmaskedLeak, leakLive[0].State);
+
+        var leakAudit = await daemon.RunFullSecurityAuditAsync();
+        Assert.Equal(9, leakAudit.TotalCount);
+        Assert.Contains("утечка пояса", leakAudit.Summary);
+        Assert.DoesNotContain("[OK] 9.", leakAudit.Summary);
+
+        envInspector.StatesByAppId["c1"] = LiveTimezoneMaskState.Verified;
+        var okAudit = await daemon.RunFullSecurityAuditAsync();
+        Assert.Equal(9, okAudit.TotalCount);
+        Assert.Contains("[OK] 9.", okAudit.Summary);
+        Assert.True(okAudit.PassedCount > leakAudit.PassedCount);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_tempDir))
