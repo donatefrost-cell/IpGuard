@@ -2600,7 +2600,10 @@ public partial class MainWindow : Window
 
         try
         {
-            IpCheckResult ipCheck = await _daemon.RefreshIpNowAsync();
+            bool viaBridge = _daemon.BridgeManager.IsRunning;
+            IpCheckResult ipCheck = viaBridge
+                ? await _daemon.BridgeManager.CheckBridgeExternalIpAsync()
+                : await _daemon.RefreshIpNowAsync();
             if (!ipCheck.Success || string.IsNullOrWhiteSpace(ipCheck.DetectedIp))
             {
                 IpReputationResultBox.Background = BrushAmberBg;
@@ -2611,7 +2614,9 @@ public partial class MainWindow : Window
             }
 
             IpReputationReport report = await _ipReputationChecker.CheckAsync(ipCheck.DetectedIp);
-            IpReputationResultText.Text = report.Summary;
+            IpReputationResultText.Text = viaBridge
+                ? $"[Мост VPS] {report.Summary}"
+                : report.Summary;
             if (report.IsClean)
             {
                 IpReputationResultBox.Background = BrushGreenBg;

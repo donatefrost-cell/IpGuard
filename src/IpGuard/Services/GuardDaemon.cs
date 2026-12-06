@@ -400,6 +400,7 @@ public sealed class GuardDaemon : IDisposable
             ? new WindowsProcessEnvironmentInspector()
             : NullProcessEnvironmentInspector.Instance);
         _bridgeManager = bridgeManager ?? new LocalVpsBridgeManager();
+        _bridgeManager.StateChanged += OnBridgeManagerStateChanged;
         _geoLookup = geoLookup ?? GeoIpLookup.LookupAsync;
         _hasActiveVpnTunnel = hasActiveVpnTunnel ?? (() => WindowsFirewallManager.DiscoverActiveVpnAddresses().Count > 0);
         _siteGuardProxy = siteGuardProxy;
@@ -1947,6 +1948,12 @@ public sealed class GuardDaemon : IDisposable
             }
 
             IpCheckResult bridgeCheck = await _bridgeManager.CheckBridgeExternalIpAsync(_cts.Token).ConfigureAwait(false);
+            VpnGeoProfile? bridgeGeo = _bridgeManager.LastBridgeGeo;
+            if (bridgeCheck.Success && bridgeGeo is null && !string.IsNullOrWhiteSpace(bridgeCheck.DetectedIp))
+            {
+                bridgeGeo = await GeoIpLookup.LookupAsync(bridgeCheck.DetectedIp, _cts.Token, _bridgeManager.LocalHttpProxyUrl).ConfigureAwait(false);
+            }
+
             lock (_stateLock)
             {
                 GuardedApp? liveApp = _config.GuardedApps.FirstOrDefault(a =>
@@ -1966,7 +1973,7 @@ public sealed class GuardDaemon : IDisposable
 
                     TryApplyBridgeOnlyFirewall(liveApp);
                     DisarmSessionLocked(liveApp, bypassPinOnce: false, isWindowRestore);
-                    string? activeTz = ResolveTargetTimezone(_config, _bridgeManager.LastBridgeGeo ?? CurrentVpnGeo);
+                    string? activeTz = ResolveTargetTimezone(_config, bridgeGeo ?? _bridgeManager.LastBridgeGeo ?? CurrentVpnGeo);
                     Log(ActivityLevel.Allow, $"Разрешён запуск {liveApp.DisplayName} через мост VPS (IP {bridgeCheck.DetectedIp}).");
                     StateChanged?.Invoke();
                     return AllowedResponse(liveApp, bridgeCheck.DetectedIp, _config.ProtectionEnabled, _config.AllowedIps, activeTz, _config.MaskAppGeoAndWebRtc, _config.ForceEnglishBrowserUi, _bridgeManager.LocalHttpProxyUrl);
@@ -3630,6 +3637,76 @@ public sealed class GuardDaemon : IDisposable
         return cloned;
     }
 
+    private void OnBridgeManagerStateChanged()
+    {
+        if (_disposed || _bridgeManager.IsRunning)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                bool changed;
+                lock (_stateLock)
+                {
+                    changed = EnforceBridgeStopKillSwitchLocked();
+                }
+
+                if (changed)
+                {
+                    StateChanged?.Invoke();
+                }
+            }
+            catch
+            {
+                // Ignore shutdown race in background Kill Switch sweep.
+            }
+        });
+    }
+
+    private bool EnforceBridgeStopKillSwitchLocked()
+    {
+        if (!_config.ProtectionEnabled || !_config.VpsBridgeEnabled)
+        {
+            return false;
+        }
+
+        bool changed = false;
+        foreach (GuardedApp app in _config.GuardedApps)
+        {
+            if (!app.Enabled || !_config.IsAppRoutedThroughBridge(app))
+            {
+                continue;
+            }
+
+            bool wasActiveSession = _activeSessions.Remove(app.Id);
+            bool runningNow = _processInspector.IsProcessRunning(app.ExeName);
+            if (!wasActiveSession && !runningNow)
+            {
+                continue;
+            }
+
+            if (_config.KillRunningOnIpMismatch && runningNow)
+            {
+                _ = _processInspector.TerminateProcesses(app.ExeName);
+                MarkRecentlyTerminatedLocked(app.Id);
+            }
+
+            TryArmApp(app);
+            if (_config.BlockBackgroundTraffic)
+            {
+                TryBlockApp(app);
+            }
+
+            Log(ActivityLevel.Warn, $"Мост VPS остановлен — сработал Kill Switch для {app.DisplayName}.");
+            changed = true;
+        }
+
+        return changed;
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -3642,6 +3719,7 @@ public sealed class GuardDaemon : IDisposable
         NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _pollTimer?.Dispose();
+        _bridgeManager.StateChanged -= OnBridgeManagerStateChanged;
         _bridgeManager.Dispose();
         _cts.Cancel();
         _cts.Dispose();

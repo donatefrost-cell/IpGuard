@@ -394,4 +394,44 @@ public sealed class VpsBridgeTests
         Assert.False(cfg.IsAppRoutedThroughBridge(appA));
         Assert.False(cfg.IsAppRoutedThroughBridge(appB));
     }
+
+    [Fact]
+    public void VpsConfigParser_NormalizesAwgV3BoolAndRangeKeys()
+    {
+        string awg31Conf = """
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+            Address = 10.8.1.2/32
+            DNS = 1.1.1.1
+            Jc = 4
+            Jmin = 40
+            Jmax = 70
+            S1 = 15
+            S2 = 25
+            S3 = 30
+            S4 = 40
+            H1 = 100 - 200
+            H2 = 300 - 400
+            H3 = 500 - 600
+            H4 = 700 - 800
+            ContentPaddingAddition = 5 - 15
+            RandomTrailers = on
+            DisableCookies = off
+
+            [Peer]
+            PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+            AllowedIPs = 0.0.0.0/0
+            Endpoint = 203.0.113.10:51820
+            """;
+
+        Assert.True(VpsConfigParser.TryParse(awg31Conf, out ParsedVpsConfig? parsed, out string? err), err);
+        Assert.NotNull(parsed?.ExtractedWgConf);
+        Assert.Equal(VpsBridgeKind.AmneziaWg, parsed!.Kind);
+        Assert.Contains("RandomTrailers = true", parsed.ExtractedWgConf!, StringComparison.Ordinal);
+        Assert.Contains("DisableCookies = false", parsed.ExtractedWgConf!, StringComparison.Ordinal);
+        Assert.Contains("H1 = 100-200", parsed.ExtractedWgConf!, StringComparison.Ordinal);
+        Assert.Contains("ContentPaddingAddition = 5-15", parsed.ExtractedWgConf!, StringComparison.Ordinal);
+        Assert.DoesNotContain("= on", parsed.ExtractedWgConf!, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("= off", parsed.ExtractedWgConf!, StringComparison.OrdinalIgnoreCase);
+    }
 }

@@ -32,8 +32,23 @@ public static class VpsConfigParser
 
     private static readonly string[] AmneziaWgObfuscationKeys =
     [
-        "Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5"
+        "Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5",
+        "HeaderProtectionKey", "ContentPaddingAddition", "RekeyAfterTime", "RekeyTimeout",
+        "RejectAfterTime", "KeepaliveTimeout", "MaxHandshakeAttempts", "RandomTrailers", "DisableCookies"
     ];
+
+    private static readonly HashSet<string> AwgBoolKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "RandomTrailers",
+        "DisableCookies"
+    };
+
+    private static readonly HashSet<string> AwgRangeKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "H1", "H2", "H3", "H4",
+        "ContentPaddingAddition", "RekeyAfterTime", "RekeyTimeout",
+        "RejectAfterTime", "KeepaliveTimeout", "MaxHandshakeAttempts"
+    };
 
     public static string ProtectSecret(string plaintext)
     {
@@ -306,6 +321,27 @@ public static class VpsConfigParser
                 }
 
                 sanitizedLines.Add($"DNS = {string.Join(", ", dnsItems)}");
+                continue;
+            }
+
+            if (AwgBoolKeys.Contains(key))
+            {
+                string? normalizedBool = NormalizeAwgBool(val);
+                if (normalizedBool is null)
+                {
+                    continue;
+                }
+
+                sanitizedLines.Add($"{key} = {normalizedBool}");
+                isAwg = true;
+                continue;
+            }
+
+            if (AwgRangeKeys.Contains(key))
+            {
+                string normalizedRange = NormalizeAwgRange(val);
+                sanitizedLines.Add($"{key} = {normalizedRange}");
+                isAwg = true;
                 continue;
             }
 
@@ -1078,6 +1114,29 @@ public static class VpsConfigParser
     {
         int lastColon = endpoint.LastIndexOf(':');
         return lastColon > 0 ? endpoint[..lastColon].Trim('[', ']') : endpoint.Trim();
+    }
+
+    internal static string? NormalizeAwgBool(string raw)
+    {
+        return raw.Trim().ToLowerInvariant() switch
+        {
+            "on" or "yes" or "true" or "1" => "true",
+            "off" or "no" or "false" or "0" => "false",
+            _ => null
+        };
+    }
+
+    internal static string NormalizeAwgRange(string raw)
+    {
+        int dash = raw.IndexOf('-');
+        if (dash < 0)
+        {
+            return raw.Trim();
+        }
+
+        string left = raw[..dash].Trim();
+        string right = raw[(dash + 1)..].Trim();
+        return $"{left}-{right}";
     }
 
     internal static bool IsSafeSshUser(string? user)
