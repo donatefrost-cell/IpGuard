@@ -564,12 +564,20 @@ public sealed class VpsBridgeTests
         Assert.Equal("LocalNet", tun.GetProperty("interface_name").GetString());
         Assert.Equal(1500, tun.GetProperty("mtu").GetInt32());
         Assert.Equal("198.18.0.1/30", tun.GetProperty("address")[0].GetString());
+        Assert.Equal("fdfe:dcba:9876::1/126", tun.GetProperty("address")[1].GetString());
         Assert.True(tun.GetProperty("auto_route").GetBoolean());
         Assert.True(tun.GetProperty("strict_route").GetBoolean());
+
+        JsonElement remoteDns = root.GetProperty("dns").GetProperty("servers")[0];
+        Assert.Equal("dns-remote", remoteDns.GetProperty("tag").GetString());
+        Assert.Equal("https", remoteDns.GetProperty("type").GetString());
+        Assert.Equal("1.1.1.1", remoteDns.GetProperty("server").GetString());
+        Assert.Equal("proxy", remoteDns.GetProperty("detour").GetString());
 
         Assert.Contains("\"detour\": \"proxy\"", tcpOnlyJson, StringComparison.Ordinal);
         Assert.Contains("\"hijack-dns\"", tcpOnlyJson, StringComparison.Ordinal);
         Assert.Contains("\"203.0.113.10/32\"", tcpOnlyJson, StringComparison.Ordinal);
+        Assert.Contains("\"2000::/3\"", tcpOnlyJson, StringComparison.Ordinal);
         Assert.Contains("\"awg-wireproxy.exe\"", tcpOnlyJson, StringComparison.Ordinal);
         Assert.Contains("\"steam.exe\"", tcpOnlyJson, StringComparison.Ordinal);
         Assert.Contains("\"browser.exe\"", tcpOnlyJson, StringComparison.Ordinal);
@@ -582,6 +590,7 @@ public sealed class VpsBridgeTests
         int privateIdx = -1;
         int procBypassIdx = -1;
         int endpointBypassIdx = -1;
+        int ipv6RejectIdx = -1;
         int udpRejectIdx = -1;
         bool udpRejectHasPort = false;
 
@@ -605,9 +614,19 @@ public sealed class VpsBridgeTests
             {
                 procBypassIdx = i;
             }
-            if (r.TryGetProperty("ip_cidr", out _))
+            if (r.TryGetProperty("ip_cidr", out JsonElement cidrEl) && cidrEl.ValueKind == JsonValueKind.Array && cidrEl.GetArrayLength() > 0)
             {
-                endpointBypassIdx = i;
+                string? cidr = cidrEl[0].GetString();
+                if (cidr == "203.0.113.10/32")
+                {
+                    endpointBypassIdx = i;
+                }
+                else if (cidr == "2000::/3" &&
+                         r.TryGetProperty("action", out JsonElement actV6) &&
+                         actV6.GetString() == "reject")
+                {
+                    ipv6RejectIdx = i;
+                }
             }
             if (r.TryGetProperty("network", out JsonElement netEl) && netEl.GetString() == "udp" &&
                 r.TryGetProperty("action", out JsonElement actRej) && actRej.GetString() == "reject")
@@ -622,7 +641,8 @@ public sealed class VpsBridgeTests
         Assert.True(privateIdx > dnsPortIdx);
         Assert.True(procBypassIdx > privateIdx);
         Assert.True(endpointBypassIdx > procBypassIdx);
-        Assert.True(udpRejectIdx > endpointBypassIdx);
+        Assert.True(ipv6RejectIdx > endpointBypassIdx);
+        Assert.True(udpRejectIdx > ipv6RejectIdx);
         Assert.False(udpRejectHasPort);
 
         IReadOnlyList<string> sanitizedBypass = VpsConfigParser.SanitizeBypassProcessNames(["steam", @"C:\foo\game.exe", "STEAM.exe", "", @"..\bad\app"]);
@@ -636,7 +656,8 @@ public sealed class VpsBridgeTests
             bypassProcessNames: null,
             stealthAdapter: false);
         Assert.Contains("\"interface_name\": \"IpGuardTun\"", udpCapableJson, StringComparison.Ordinal);
-        Assert.DoesNotContain("\"action\": \"reject\"", udpCapableJson, StringComparison.Ordinal);
+        Assert.Contains("\"2000::/3\"", udpCapableJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"network\": \"udp\"", udpCapableJson, StringComparison.Ordinal);
         Assert.Contains("\"listen_port\": 10808", udpCapableJson, StringComparison.Ordinal);
     }
 
@@ -829,7 +850,7 @@ public sealed class VpsBridgeTests
             Assert.False(fw.IsBlocked("tg-1"));
 
             // Stopping bridge safely MUST engage fail-closed block / kill-switch.
-            await daemon.StopBridgeSafelyAsync();
+            await daemon.StopBridgeSafelyAsync(safeWaitOverride: TimeSpan.FromMilliseconds(150));
             Assert.False(bridge.IsRunning);
             Assert.True(fw.IsBlocked("tg-1"));
         }
@@ -912,5 +933,116 @@ public sealed class VpsBridgeTests
 
         GuardConfig pinned = new() { PinnedAppTimezone = "America/New_York" };
         Assert.Equal("America/New_York", GuardDaemon.ResolveTargetTimezone(pinned, bridgeGeo));
+    }
+
+    [Fact]
+    public async Task GuardDaemon_StopBridgeSafelyAsync_WaitsAndKillsLingeringAppsBeforeStoppingBridge()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "IpGuardSafeStopTest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            using TcpListener mockUpstream = new(IPAddress.Loopback, 0);
+            mockUpstream.Start();
+            int upstreamPort = ((IPEndPoint)mockUpstream.LocalEndpoint).Port;
+
+            using LocalVpsBridgeManager bridge = new();
+            await bridge.StartLoopbackForwarderForTestAsync(new Uri($"http://127.0.0.1:{upstreamPort}"));
+
+            GuardedApp app = new()
+            {
+                Id = "app-1",
+                DisplayName = "Test Browser",
+                ExeName = "chrome.exe",
+                ExecutablePath = @"C:\Chrome\chrome.exe",
+                Enabled = true
+            };
+
+            ConfigStore store = new(Path.Combine(tempDir, "config.json"));
+            store.Save(new GuardConfig
+            {
+                ProtectionEnabled = true,
+                VpsBridgeEnabled = true,
+                BridgeApplyToAllApps = true,
+                BlockBackgroundTraffic = true,
+                KillRunningOnIpMismatch = true,
+                GuardedApps = [app],
+                AllowedIps = ["203.0.113.1"]
+            });
+
+            MockProcessInspector proc = new();
+            proc.Running.Add("chrome.exe");
+            MockWindowInspector win = new();
+            win.TaskbarVisible.Add("chrome.exe");
+            MockFirewallManager fw = new();
+
+            using GuardDaemon daemon = new(
+                store,
+                new StaticIpChecker(),
+                new IfeoManager(new NullIfeoRegistry()),
+                proc,
+                ipGuardExePath: @"C:\IpGuard\IpGuard.exe",
+                firewallManager: fw,
+                windowInspector: win,
+                bridgeManager: bridge);
+
+            await daemon.StartAsync();
+
+            System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+            await daemon.StopBridgeSafelyAsync(safeWaitOverride: TimeSpan.FromMilliseconds(450));
+            sw.Stop();
+
+            Assert.True(sw.ElapsedMilliseconds >= 350, $"Expected safe wait >= 350ms, actual {sw.ElapsedMilliseconds}ms");
+            Assert.False(bridge.IsRunning);
+            Assert.False(proc.IsProcessRunning("chrome.exe"));
+            Assert.True(fw.IsBlocked("app-1"));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task LocalVpsBridgeManager_BlocksLoopbackSsrfAndStripsDuplicateProxyAuth()
+    {
+        Assert.True(LocalVpsBridgeManager.IsLoopbackOrUnspecifiedTarget("localhost"));
+        Assert.True(LocalVpsBridgeManager.IsLoopbackOrUnspecifiedTarget("sub.localhost"));
+        Assert.True(LocalVpsBridgeManager.IsLoopbackOrUnspecifiedTarget("127.0.0.1"));
+        Assert.True(LocalVpsBridgeManager.IsLoopbackOrUnspecifiedTarget("127.0.10.5"));
+        Assert.True(LocalVpsBridgeManager.IsLoopbackOrUnspecifiedTarget("0.0.0.0"));
+        Assert.True(LocalVpsBridgeManager.IsLoopbackOrUnspecifiedTarget("::1"));
+        Assert.True(LocalVpsBridgeManager.IsLoopbackOrUnspecifiedTarget("::"));
+        Assert.False(LocalVpsBridgeManager.IsLoopbackOrUnspecifiedTarget("example.com"));
+        Assert.False(LocalVpsBridgeManager.IsLoopbackOrUnspecifiedTarget("203.0.113.10"));
+
+        string injected = LocalVpsBridgeManager.InjectUpstreamProxyAuthHeader(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic evil\r\nUser-Agent: test",
+            new Uri("http://alice:s3cret@203.0.113.10:3128"));
+        Assert.DoesNotContain("Basic evil", injected, StringComparison.Ordinal);
+        Assert.Equal(1, injected.Split("Proxy-Authorization:", StringSplitOptions.None).Length - 1);
+
+        using TcpListener mockUpstream = new(IPAddress.Loopback, 0);
+        mockUpstream.Start();
+        int upstreamPort = ((IPEndPoint)mockUpstream.LocalEndpoint).Port;
+
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(5));
+        using LocalVpsBridgeManager bridge = new();
+        int bridgePort = await bridge.StartLoopbackForwarderForTestAsync(
+            new Uri($"http://127.0.0.1:{upstreamPort}"),
+            cts.Token);
+
+        using TcpClient caller = new();
+        await caller.ConnectAsync(IPAddress.Loopback, bridgePort, cts.Token);
+        using NetworkStream stream = caller.GetStream();
+
+        byte[] ssrfReq = Encoding.ASCII.GetBytes("CONNECT 127.0.0.1:22 HTTP/1.1\r\nHost: 127.0.0.1:22\r\n\r\n");
+        await stream.WriteAsync(ssrfReq, cts.Token);
+        await stream.FlushAsync(cts.Token);
+
+        byte[] respBuf = new byte[512];
+        int read = await stream.ReadAsync(respBuf, cts.Token);
+        string resp = Encoding.ASCII.GetString(respBuf, 0, read);
+        Assert.Contains("403 Forbidden", resp, StringComparison.Ordinal);
     }
 }

@@ -36,21 +36,30 @@ public sealed class WindowsHostsFileBackend : IHostsFileBackend
 
     public bool WriteAllText(string content)
     {
-        try
+        string? dir = Path.GetDirectoryName(_hostsPath);
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            string? dir = Path.GetDirectoryName(_hostsPath);
-            if (!string.IsNullOrWhiteSpace(dir))
+            try
             {
-                Directory.CreateDirectory(dir);
-            }
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
 
-            File.WriteAllText(_hostsPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            return true;
+                File.WriteAllText(_hostsPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                return true;
+            }
+            catch (IOException) when (attempt < 2)
+            {
+                Thread.Sleep(40);
+            }
+            catch
+            {
+                return false;
+            }
         }
-        catch
-        {
-            return false;
-        }
+
+        return false;
     }
 
     public void FlushDnsCache()

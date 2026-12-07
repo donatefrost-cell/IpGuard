@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
@@ -1134,7 +1135,7 @@ public sealed partial class SiteGuardProxy : IDisposable
 
     private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
     {
-        client.NoDelay = true;
+        ConfigureRelaySocket(client.Client);
         int clientLocalPort = (client.Client.RemoteEndPoint as IPEndPoint)?.Port ?? 0;
         using NetworkStream clientStream = client.GetStream();
 
@@ -1474,19 +1475,35 @@ public sealed partial class SiteGuardProxy : IDisposable
         return await ConnectTcpWithTimeoutAsync(host, port, ct).ConfigureAwait(false);
     }
 
+    private static void ConfigureRelaySocket(Socket socket)
+    {
+        try
+        {
+            socket.NoDelay = true;
+            socket.ReceiveBufferSize = 65536;
+            socket.SendBufferSize = 65536;
+            socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+        }
+        catch
+        {
+            // Ignore socket option failures on closed handles.
+        }
+    }
+
     private static async Task<Stream?> ConnectTcpWithTimeoutAsync(string host, int port, CancellationToken ct)
     {
-        TcpClient remote = new() { NoDelay = true };
+        Socket socket = new(SocketType.Stream, ProtocolType.Tcp);
+        ConfigureRelaySocket(socket);
         try
         {
             using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(IoTimeout);
-            await remote.ConnectAsync(host, port, timeoutCts.Token).ConfigureAwait(false);
-            return remote.GetStream();
+            await socket.ConnectAsync(host, port, timeoutCts.Token).ConfigureAwait(false);
+            return new NetworkStream(socket, ownsSocket: true);
         }
         catch
         {
-            remote.Dispose();
+            socket.Dispose();
             return null;
         }
     }
@@ -1500,7 +1517,7 @@ public sealed partial class SiteGuardProxy : IDisposable
         bool isClientToServer = false,
         bool allowReverify = false)
     {
-        byte[] buffer = new byte[16 * 1024];
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
         try
         {
             while (!tunnelCts.IsCancellationRequested)
@@ -1570,6 +1587,7 @@ public sealed partial class SiteGuardProxy : IDisposable
         }
         finally
         {
+            ArrayPool<byte>.Shared.Return(buffer);
             if (cancelPeerOnEof)
             {
                 try

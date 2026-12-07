@@ -3975,24 +3975,38 @@ public sealed class GuardDaemon : IDisposable
 
     public async Task<(bool Ok, bool TunActive, string Message)> SetBridgeWholeDeviceModeAsync(
         bool enable,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        TimeSpan? safeWaitOverride = null)
     {
         _switchingWholeDeviceMode = true;
         try
         {
             if (!enable)
             {
-                _ignoreNetworkTransitionUntilUtc = _utcNow().AddSeconds(4);
+                bool hadTunOrProxy;
+                bool protectionOn;
+                int configuredDelay;
+                lock (_stateLock)
+                {
+                    hadTunOrProxy = _bridgeManager.IsTunActive || _config.OwnedManualSystemProxy;
+                    protectionOn = _config.ProtectionEnabled;
+                    configuredDelay = _config.VpnActionDelaySeconds;
+                }
+
+                TimeSpan safeWait = protectionOn && hadTunOrProxy
+                    ? (safeWaitOverride ?? TimeSpan.FromSeconds(Math.Clamp(Math.Max(3, configuredDelay), 3, 15)))
+                    : TimeSpan.FromMilliseconds(150);
+
+                _ignoreNetworkTransitionUntilUtc = _utcNow().Add(safeWait).AddSeconds(4);
 
                 bool shouldDelayTeardown = false;
                 lock (_stateLock)
                 {
-                    bool hadTunOrProxy = _bridgeManager.IsTunActive || _config.OwnedManualSystemProxy;
                     if (hadTunOrProxy && _config.ProtectionEnabled)
                     {
                         SyncHostsSiteBlockerLocked(forceFailClosed: true);
                         _siteGuardProxy?.CloseAllActiveTunnels();
-                        if (EnforceBridgeStopKillSwitchLocked())
+                        if (EnforceBridgeStopKillSwitchLocked(ignoreVpsBridgeEnabledFlag: true))
                         {
                             shouldDelayTeardown = true;
                         }
@@ -4004,6 +4018,8 @@ public sealed class GuardDaemon : IDisposable
                                 TryApplyBridgeOnlyFirewall(app);
                             }
                         }
+
+                        shouldDelayTeardown = true;
                     }
 
                     _ = SyncBridgeSystemProxyLocked(forceOff: true);
@@ -4011,7 +4027,12 @@ public sealed class GuardDaemon : IDisposable
 
                 if (shouldDelayTeardown)
                 {
-                    await Task.Delay(150, ct).ConfigureAwait(false);
+                    if (safeWait >= TimeSpan.FromSeconds(1))
+                    {
+                        Log(ActivityLevel.Info, $"Закрываю защищённые программы и жду {(int)Math.Ceiling(safeWait.TotalSeconds)} с перед отключением режима «Весь трафик устройства»...");
+                    }
+
+                    await WaitForGuardedAppsShutdownAsync(safeWait, ct).ConfigureAwait(false);
                 }
 
                 await _bridgeManager.SetWholeDeviceTunAsync(false, ct: ct).ConfigureAwait(false);
@@ -4085,21 +4106,35 @@ public sealed class GuardDaemon : IDisposable
         }
     }
 
-    public async Task StopBridgeSafelyAsync(CancellationToken ct = default)
+    public async Task StopBridgeSafelyAsync(CancellationToken ct = default, TimeSpan? safeWaitOverride = null)
     {
-        _ignoreNetworkTransitionUntilUtc = _utcNow().AddSeconds(4);
+        TimeSpan safeWait;
+        lock (_stateLock)
+        {
+            bool needSafeWait = _config.ProtectionEnabled && (_bridgeManager.IsRunning || _bridgeManager.IsTunActive);
+            safeWait = needSafeWait
+                ? (safeWaitOverride ?? TimeSpan.FromSeconds(Math.Clamp(Math.Max(3, _config.VpnActionDelaySeconds), 3, 15)))
+                : TimeSpan.FromMilliseconds(150);
+        }
+
+        _ignoreNetworkTransitionUntilUtc = _utcNow().Add(safeWait).AddSeconds(4);
         _switchingWholeDeviceMode = true;
         try
         {
             lock (_stateLock)
             {
-                EnforceBridgeStopKillSwitchLocked();
+                _ = EnforceBridgeStopKillSwitchLocked(ignoreVpsBridgeEnabledFlag: true);
                 SyncHostsSiteBlockerLocked(forceFailClosed: true);
                 _siteGuardProxy?.CloseAllActiveTunnels();
                 _ = SyncBridgeSystemProxyLocked(forceOff: true);
             }
 
-            await Task.Delay(150, ct).ConfigureAwait(false);
+            if (safeWait >= TimeSpan.FromSeconds(1))
+            {
+                Log(ActivityLevel.Info, $"Закрываю защищённые программы и жду {(int)Math.Ceiling(safeWait.TotalSeconds)} с перед отключением моста VPS...");
+            }
+
+            await WaitForGuardedAppsShutdownAsync(safeWait, ct).ConfigureAwait(false);
             await _bridgeManager.StopAsync(ct).ConfigureAwait(false);
 
             lock (_stateLock)
@@ -4255,17 +4290,83 @@ public sealed class GuardDaemon : IDisposable
         return ok;
     }
 
-    private bool EnforceBridgeStopKillSwitchLocked()
+    private async Task WaitForGuardedAppsShutdownAsync(TimeSpan waitDuration, CancellationToken ct)
     {
-        if (!_config.ProtectionEnabled || !_config.VpsBridgeEnabled)
+        if (waitDuration <= TimeSpan.Zero)
+        {
+            return;
+        }
+
+        DateTime deadlineUtc = _utcNow().Add(waitDuration);
+        while (true)
+        {
+            SweepAndKillTargetedBridgeAppsLocked();
+
+            TimeSpan remaining = deadlineUtc - _utcNow();
+            if (remaining <= TimeSpan.Zero)
+            {
+                break;
+            }
+
+            TimeSpan step = remaining > TimeSpan.FromMilliseconds(200)
+                ? TimeSpan.FromMilliseconds(200)
+                : remaining;
+            await Task.Delay(step, ct).ConfigureAwait(false);
+        }
+
+        SweepAndKillTargetedBridgeAppsLocked();
+    }
+
+    private void SweepAndKillTargetedBridgeAppsLocked()
+    {
+        lock (_stateLock)
+        {
+            if (!_config.ProtectionEnabled)
+            {
+                return;
+            }
+
+            bool tunOrWholeDevice = _config.BridgeWholeDeviceMode || _bridgeManager.IsTunActive;
+            foreach (GuardedApp app in _config.GuardedApps)
+            {
+                if (!app.Enabled)
+                {
+                    continue;
+                }
+
+                bool targeted = _config.IsAppRoutedThroughBridge(app) || tunOrWholeDevice;
+                if (!targeted)
+                {
+                    continue;
+                }
+
+                if (_config.BlockBackgroundTraffic)
+                {
+                    TryBlockApp(app);
+                }
+
+                if (_config.KillRunningOnIpMismatch && _processInspector.IsProcessRunning(app.ExeName))
+                {
+                    _ = _processInspector.TerminateProcesses(app.ExeName);
+                    MarkRecentlyTerminatedLocked(app.Id);
+                }
+            }
+        }
+    }
+
+    private bool EnforceBridgeStopKillSwitchLocked(bool ignoreVpsBridgeEnabledFlag = false)
+    {
+        if (!_config.ProtectionEnabled || (!ignoreVpsBridgeEnabledFlag && !_config.VpsBridgeEnabled))
         {
             return false;
         }
 
+        bool tunOrWholeDevice = _config.BridgeWholeDeviceMode || _bridgeManager.IsTunActive;
         bool changed = false;
         foreach (GuardedApp app in _config.GuardedApps)
         {
-            if (!app.Enabled || !_config.IsAppRoutedThroughBridge(app))
+            bool targeted = app.Enabled && (_config.IsAppRoutedThroughBridge(app) || tunOrWholeDevice);
+            if (!targeted)
             {
                 continue;
             }

@@ -3182,21 +3182,26 @@ public partial class MainWindow : Window
         try
         {
             GuardConfig cfg = _daemon.ConfigSnapshot;
-            cfg.VpsBridgeEnabled = enable;
+
             if (!enable)
             {
+                if (_daemon.BridgeManager.IsRunning || _daemon.BridgeManager.IsTunActive)
+                {
+                    ShowVpsBridgeBanner("Закрываю защищённые программы и жду 3 сек перед отключением VPN (защита от утечек)...");
+                    await _daemon.StopBridgeSafelyAsync();
+                }
+
+                cfg = _daemon.ConfigSnapshot;
+                cfg.VpsBridgeEnabled = false;
                 cfg.BridgeWholeDeviceMode = false;
-            }
-
-            await _daemon.ApplyConfigAsync(cfg);
-
-            if (!enable)
-            {
-                await _daemon.StopBridgeSafelyAsync();
+                await _daemon.ApplyConfigAsync(cfg);
                 HideVpsBridgeBanner();
             }
             else
             {
+                cfg.VpsBridgeEnabled = true;
+                await _daemon.ApplyConfigAsync(cfg);
+
                 VpsBridgeProfile? active = cfg.VpsBridgeProfiles.FirstOrDefault(p => p.Id == cfg.ActiveVpsBridgeProfileId)
                     ?? cfg.VpsBridgeProfiles.FirstOrDefault();
                 if (active is not null && !_daemon.BridgeManager.IsRunning)
@@ -3335,6 +3340,7 @@ public partial class MainWindow : Window
         if (_daemon.BridgeManager.IsRunning)
         {
             ToggleVpsBridgeRunButton.IsEnabled = false;
+            ShowVpsBridgeBanner("Закрываю защищённые программы и жду 3 сек перед отключением VPN (защита от утечек)...");
             try
             {
                 await _daemon.StopBridgeSafelyAsync();
@@ -3553,7 +3559,7 @@ public partial class MainWindow : Window
             }
             else
             {
-                ShowVpsBridgeBanner("Безопасно отключаю «Весь трафик устройства» (защита сайтов и приложений активна)...");
+                ShowVpsBridgeBanner("Закрываю защищённые программы и жду 3 сек перед отключением «Весь трафик устройства»...");
                 (bool ok, _, string msg) = await _daemon.SetBridgeWholeDeviceModeAsync(false);
                 ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok);
             }

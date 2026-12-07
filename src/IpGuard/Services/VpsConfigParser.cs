@@ -316,7 +316,7 @@ public static class VpsConfigParser
             ["type"] = "tun",
             ["tag"] = "tun-in",
             ["interface_name"] = stealthAdapter ? "LocalNet" : "IpGuardTun",
-            ["address"] = new JsonArray("198.18.0.1/30"),
+            ["address"] = new JsonArray("198.18.0.1/30", "fdfe:dcba:9876::1/126"),
             ["auto_route"] = true,
             ["strict_route"] = true,
             ["stack"] = "mixed"
@@ -366,6 +366,13 @@ public static class VpsConfigParser
             });
         }
 
+        // Reject public IPv6 traffic before default routing to prevent ISP IPv6 leaks in IPv4-only bridges.
+        routeRules.Add(new JsonObject
+        {
+            ["ip_cidr"] = new JsonArray("2000::/3"),
+            ["action"] = "reject"
+        });
+
         if (upstreamTcpOnly)
         {
             // Force QUIC/HTTP3 and other non-local UDP to fail immediately so Chromium/Electron/Telegram
@@ -390,9 +397,8 @@ public static class VpsConfigParser
                     new JsonObject
                     {
                         ["tag"] = "dns-remote",
-                        ["type"] = "tcp",
+                        ["type"] = "https",
                         ["server"] = "1.1.1.1",
-                        ["server_port"] = 53,
                         ["detour"] = "proxy"
                     },
                     new JsonObject

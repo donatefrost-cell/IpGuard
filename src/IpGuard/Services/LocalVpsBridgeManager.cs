@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
@@ -834,7 +835,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
     private static async Task HandleProxyClientAsync(TcpClient client, Uri upstreamUri, CancellationToken ct)
     {
         using TcpClient ownedClient = client;
-        ownedClient.NoDelay = true;
+        ConfigureRelaySocket(ownedClient);
         using NetworkStream clientStream = ownedClient.GetStream();
 
         byte[] headerBuf = new byte[16384];
@@ -904,7 +905,16 @@ public sealed class LocalVpsBridgeManager : IDisposable
                 return;
             }
 
-            using TcpClient upstream = new() { NoDelay = true };
+            if (IsLoopbackOrUnspecifiedTarget(targetHost))
+            {
+                await clientStream.WriteAsync(
+                    "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8.ToArray(),
+                    hsCt).ConfigureAwait(false);
+                return;
+            }
+
+            using TcpClient upstream = new();
+            ConfigureRelaySocket(upstream);
             await upstream.ConnectAsync(upstreamUri.Host, upstreamUri.Port, hsCt).ConfigureAwait(false);
             using NetworkStream upStream = upstream.GetStream();
 
@@ -945,18 +955,54 @@ public sealed class LocalVpsBridgeManager : IDisposable
         }
     }
 
-    private static string InjectUpstreamProxyAuthHeader(string rawHeaders, Uri upstreamUri)
+    internal static bool IsLoopbackOrUnspecifiedTarget(string? host)
     {
-        if (string.IsNullOrWhiteSpace(upstreamUri.UserInfo))
+        if (string.IsNullOrWhiteSpace(host))
         {
-            return rawHeaders;
+            return true;
         }
 
-        string[] creds = upstreamUri.UserInfo.Split(':', 2);
-        string user = Uri.UnescapeDataString(creds[0]);
-        string pass = creds.Length > 1 ? Uri.UnescapeDataString(creds[1]) : string.Empty;
-        string basic = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{user}:{pass}"));
-        return $"{rawHeaders}\r\nProxy-Authorization: Basic {basic}";
+        string normalized = host.Trim().Trim('[', ']').TrimEnd('.');
+        if (normalized.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            normalized.EndsWith(".localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (IPAddress.TryParse(normalized, out IPAddress? ip))
+        {
+            return IPAddress.IsLoopback(ip) ||
+                   ip.Equals(IPAddress.Any) ||
+                   ip.Equals(IPAddress.IPv6Any);
+        }
+
+        return false;
+    }
+
+    internal static string InjectUpstreamProxyAuthHeader(string rawHeaders, Uri upstreamUri)
+    {
+        string[] lines = rawHeaders.Split("\r\n", StringSplitOptions.None);
+        List<string> filtered = new(lines.Length + 1);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (i > 0 && lines[i].StartsWith("Proxy-Authorization:", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            filtered.Add(lines[i]);
+        }
+
+        if (!string.IsNullOrWhiteSpace(upstreamUri.UserInfo))
+        {
+            string[] creds = upstreamUri.UserInfo.Split(':', 2);
+            string user = Uri.UnescapeDataString(creds[0]);
+            string pass = creds.Length > 1 ? Uri.UnescapeDataString(creds[1]) : string.Empty;
+            string basic = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{user}:{pass}"));
+            filtered.Add($"Proxy-Authorization: Basic {basic}");
+        }
+
+        return string.Join("\r\n", filtered);
     }
 
     private static async Task ConnectUpstreamSocks5Async(
@@ -1150,6 +1196,21 @@ public sealed class LocalVpsBridgeManager : IDisposable
         return string.Join("\r\n", rewritten);
     }
 
+    private static void ConfigureRelaySocket(TcpClient client)
+    {
+        try
+        {
+            client.NoDelay = true;
+            client.ReceiveBufferSize = 65536;
+            client.SendBufferSize = 65536;
+            client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+        }
+        catch
+        {
+            // Ignore socket option failures on closed handles.
+        }
+    }
+
     private static async Task RelayBidirectionalAsync(
         TcpClient client,
         TcpClient upstream,
@@ -1157,39 +1218,51 @@ public sealed class LocalVpsBridgeManager : IDisposable
         NetworkStream upStream,
         CancellationToken ct)
     {
-        Task c2u = Task.Run(async () =>
-        {
-            try
-            {
-                await clientStream.CopyToAsync(upStream, ct).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Normal socket shutdown or cancellation.
-            }
-            finally
-            {
-                try { upstream.Client.Shutdown(SocketShutdown.Send); } catch { }
-            }
-        }, ct);
+        using CancellationTokenSource peerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
-        Task u2c = Task.Run(async () =>
-        {
-            try
-            {
-                await upStream.CopyToAsync(clientStream, ct).ConfigureAwait(false);
-            }
-            catch
-            {
-                // Normal socket shutdown or cancellation.
-            }
-            finally
-            {
-                try { client.Client.Shutdown(SocketShutdown.Send); } catch { }
-            }
-        }, ct);
+        Task c2u = CopyHalfAsync(clientStream, upStream, upstream, peerCts.Token);
+        Task u2c = CopyHalfAsync(upStream, clientStream, client, peerCts.Token);
 
-        await Task.WhenAll(c2u, u2c).ConfigureAwait(false);
+        Task firstDone = await Task.WhenAny(c2u, u2c).ConfigureAwait(false);
+        Task remaining = ReferenceEquals(firstDone, c2u) ? u2c : c2u;
+        await Task.WhenAny(remaining, Task.Delay(TimeSpan.FromSeconds(2), CancellationToken.None)).ConfigureAwait(false);
+        try { peerCts.Cancel(); } catch { }
+
+        try
+        {
+            await Task.WhenAll(c2u, u2c).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Ignore expected cancellation on peer close.
+        }
+    }
+
+    private static async Task CopyHalfAsync(NetworkStream src, NetworkStream dst, TcpClient dstTcp, CancellationToken ct)
+    {
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                int read = await src.ReadAsync(buffer, ct).ConfigureAwait(false);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                await dst.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            // Normal socket shutdown or cancellation.
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            try { dstTcp.Client.Shutdown(SocketShutdown.Send); } catch { }
+        }
     }
 
     internal static IReadOnlyList<string> BuildSshArgumentList(SshBridgeSpec spec, int socksPort)
@@ -1693,6 +1766,14 @@ public sealed class LocalVpsBridgeManager : IDisposable
             if (!proc.HasExited)
             {
                 proc.Kill(entireProcessTree: true);
+                try
+                {
+                    proc.WaitForExit(1000);
+                }
+                catch
+                {
+                    // Ignore wait race.
+                }
             }
         }
         catch
@@ -1714,11 +1795,49 @@ public sealed class LocalVpsBridgeManager : IDisposable
 
         try
         {
-            Directory.Delete(dir, recursive: true);
+            foreach (string file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+            {
+                if (file.EndsWith(".conf", StringComparison.OrdinalIgnoreCase) ||
+                    file.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        FileInfo fi = new(file);
+                        long len = fi.Exists ? fi.Length : 0;
+                        if (len > 0 && len <= 1024 * 1024)
+                        {
+                            using FileStream fs = new(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                            byte[] zeros = new byte[(int)len];
+                            fs.Write(zeros, 0, zeros.Length);
+                            fs.Flush();
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore wipe failure if file is still locked.
+                    }
+                }
+            }
         }
         catch
         {
-            // Ignore locked temp file cleanup failure.
+            // Ignore enumeration errors during cleanup.
+        }
+
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+                return;
+            }
+            catch
+            {
+                if (attempt < 2)
+                {
+                    Thread.Sleep(50);
+                }
+            }
         }
     }
 }
