@@ -287,13 +287,96 @@ public static class VpsConfigParser
         return result;
     }
 
+    private static readonly HashSet<string> KnownDohDnsIps = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "1.1.1.1",
+        "1.0.0.1",
+        "8.8.8.8",
+        "8.8.4.4",
+        "9.9.9.9",
+        "149.112.112.112"
+    };
+
+    public static string NormalizeIpv4Dns(string? raw, string fallback)
+    {
+        if (!string.IsNullOrWhiteSpace(raw) &&
+            IPAddress.TryParse(raw.Trim(), out IPAddress? ip) &&
+            ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+            !ip.Equals(IPAddress.Any) &&
+            !IPAddress.IsLoopback(ip))
+        {
+            return ip.ToString();
+        }
+
+        return fallback;
+    }
+
+    public static IReadOnlyList<string> SanitizeIpv4List(IEnumerable<string>? rawList)
+    {
+        if (rawList is null)
+        {
+            return [];
+        }
+
+        List<string> result = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string? raw in rawList)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            foreach (string token in raw.Split([',', ';', ' ', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (IPAddress.TryParse(token.Trim(), out IPAddress? ip) &&
+                    ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                {
+                    string clean = ip.ToString();
+                    if (seen.Add(clean))
+                    {
+                        result.Add(clean);
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static JsonObject BuildTunRemoteDnsServer(string tag, string ipv4)
+    {
+        if (KnownDohDnsIps.Contains(ipv4))
+        {
+            return new JsonObject
+            {
+                ["tag"] = tag,
+                ["type"] = "https",
+                ["server"] = ipv4,
+                ["detour"] = "proxy"
+            };
+        }
+
+        return new JsonObject
+        {
+            ["tag"] = tag,
+            ["type"] = "tcp",
+            ["server"] = ipv4,
+            ["server_port"] = 53,
+            ["detour"] = "proxy"
+        };
+    }
+
     public static string BuildSingBoxWholeDeviceTunConfigJson(
         string upstreamOutboundJson,
         int? mixedListenPort,
         string? bypassEndpointHost,
         bool upstreamTcpOnly,
         IEnumerable<string>? bypassProcessNames = null,
-        bool stealthAdapter = true)
+        bool stealthAdapter = true,
+        string? primaryDns = null,
+        string? secondaryDns = null,
+        IEnumerable<string>? dnsBypassIps = null)
     {
         JsonNode outboundNode = JsonNode.Parse(upstreamOutboundJson)
             ?? throw new InvalidOperationException("Некорректный JSON outbound для sing-box.");
@@ -321,10 +404,7 @@ public static class VpsConfigParser
             ["strict_route"] = true,
             ["stack"] = "mixed"
         };
-        if (stealthAdapter)
-        {
-            tunInbound["mtu"] = 1500;
-        }
+        tunInbound["mtu"] = stealthAdapter ? 1500 : 1360;
 
         inbounds.Add(tunInbound);
 
@@ -355,13 +435,29 @@ public static class VpsConfigParser
             }
         };
 
+        string? bypassEndpointIpv4 = null;
         if (!string.IsNullOrWhiteSpace(bypassEndpointHost) &&
             IPAddress.TryParse(bypassEndpointHost.Trim(), out IPAddress? parsedBypassIp) &&
             parsedBypassIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
         {
+            bypassEndpointIpv4 = parsedBypassIp.ToString();
             routeRules.Add(new JsonObject
             {
-                ["ip_cidr"] = new JsonArray($"{parsedBypassIp}/32"),
+                ["ip_cidr"] = new JsonArray($"{bypassEndpointIpv4}/32"),
+                ["outbound"] = "direct"
+            });
+        }
+
+        foreach (string dnsBypassIp in SanitizeIpv4List(dnsBypassIps))
+        {
+            if (string.Equals(dnsBypassIp, bypassEndpointIpv4, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            routeRules.Add(new JsonObject
+            {
+                ["ip_cidr"] = new JsonArray($"{dnsBypassIp}/32"),
                 ["outbound"] = "direct"
             });
         }
@@ -384,6 +480,30 @@ public static class VpsConfigParser
             });
         }
 
+        string resolvedPrimaryDns = NormalizeIpv4Dns(primaryDns, "1.1.1.1");
+        string? resolvedSecondaryDns = !string.IsNullOrWhiteSpace(secondaryDns) &&
+                                       IPAddress.TryParse(secondaryDns.Trim(), out IPAddress? secIp) &&
+                                       secIp.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+                                       !secIp.Equals(IPAddress.Any) &&
+                                       !IPAddress.IsLoopback(secIp) &&
+                                       !string.Equals(secIp.ToString(), resolvedPrimaryDns, StringComparison.Ordinal)
+            ? secIp.ToString()
+            : null;
+
+        JsonArray dnsServers = new()
+        {
+            BuildTunRemoteDnsServer("dns-remote", resolvedPrimaryDns)
+        };
+        if (!string.IsNullOrWhiteSpace(resolvedSecondaryDns))
+        {
+            dnsServers.Add(BuildTunRemoteDnsServer("dns-fallback", resolvedSecondaryDns));
+        }
+        dnsServers.Add(new JsonObject
+        {
+            ["tag"] = "dns-local",
+            ["type"] = "local"
+        });
+
         JsonObject root = new()
         {
             ["log"] = new JsonObject
@@ -392,21 +512,7 @@ public static class VpsConfigParser
             },
             ["dns"] = new JsonObject
             {
-                ["servers"] = new JsonArray
-                {
-                    new JsonObject
-                    {
-                        ["tag"] = "dns-remote",
-                        ["type"] = "https",
-                        ["server"] = "1.1.1.1",
-                        ["detour"] = "proxy"
-                    },
-                    new JsonObject
-                    {
-                        ["tag"] = "dns-local",
-                        ["type"] = "local"
-                    }
-                },
+                ["servers"] = dnsServers,
                 ["rules"] = new JsonArray
                 {
                     new JsonObject

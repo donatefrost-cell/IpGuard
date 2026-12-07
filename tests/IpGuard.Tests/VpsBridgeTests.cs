@@ -656,6 +656,7 @@ public sealed class VpsBridgeTests
             bypassProcessNames: null,
             stealthAdapter: false);
         Assert.Contains("\"interface_name\": \"IpGuardTun\"", udpCapableJson, StringComparison.Ordinal);
+        Assert.Contains("\"mtu\": 1360", udpCapableJson, StringComparison.Ordinal);
         Assert.Contains("\"2000::/3\"", udpCapableJson, StringComparison.Ordinal);
         Assert.DoesNotContain("\"network\": \"udp\"", udpCapableJson, StringComparison.Ordinal);
         Assert.Contains("\"listen_port\": 10808", udpCapableJson, StringComparison.Ordinal);
@@ -988,11 +989,16 @@ public sealed class VpsBridgeTests
 
             await daemon.StartAsync();
 
+            List<int> ticks = [];
             System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-            await daemon.StopBridgeSafelyAsync(safeWaitOverride: TimeSpan.FromMilliseconds(450));
+            await daemon.StopBridgeSafelyAsync(
+                safeWaitOverride: TimeSpan.FromMilliseconds(450),
+                onCountdownTick: t => ticks.Add(t));
             sw.Stop();
 
             Assert.True(sw.ElapsedMilliseconds >= 350, $"Expected safe wait >= 350ms, actual {sw.ElapsedMilliseconds}ms");
+            Assert.NotEmpty(ticks);
+            Assert.Contains(1, ticks);
             Assert.False(bridge.IsRunning);
             Assert.False(proc.IsProcessRunning("chrome.exe"));
             Assert.True(fw.IsBlocked("app-1"));
@@ -1044,5 +1050,266 @@ public sealed class VpsBridgeTests
         int read = await stream.ReadAsync(respBuf, cts.Token);
         string resp = Encoding.ASCII.GetString(respBuf, 0, read);
         Assert.Contains("403 Forbidden", resp, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task LocalVpsBridgeManager_Socks5LoopbackListener_ForwardsAuthUpstreamAndBlocksSsrf()
+    {
+        using TcpListener mockUpstreamSocks = new(IPAddress.Loopback, 0);
+        mockUpstreamSocks.Start();
+        int upstreamPort = ((IPEndPoint)mockUpstreamSocks.LocalEndpoint).Port;
+
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(6));
+        string? capturedDomain = null;
+        string? capturedUser = null;
+        string? capturedPass = null;
+
+        Task mockServerTask = Task.Run(async () =>
+        {
+            using TcpClient upClient = await mockUpstreamSocks.AcceptTcpClientAsync(cts.Token);
+            using NetworkStream s = upClient.GetStream();
+
+            byte[] greetHead = new byte[2];
+            await s.ReadExactlyAsync(greetHead, cts.Token);
+            byte[] methods = new byte[greetHead[1]];
+            await s.ReadExactlyAsync(methods, cts.Token);
+            await s.WriteAsync(new byte[] { 0x05, 0x02 }, cts.Token); // Request username/password
+
+            byte[] authHead = new byte[2];
+            await s.ReadExactlyAsync(authHead, cts.Token);
+            byte[] uBytes = new byte[authHead[1]];
+            await s.ReadExactlyAsync(uBytes, cts.Token);
+            byte[] pLen = new byte[1];
+            await s.ReadExactlyAsync(pLen, cts.Token);
+            byte[] pBytes = new byte[pLen[0]];
+            await s.ReadExactlyAsync(pBytes, cts.Token);
+            capturedUser = Encoding.UTF8.GetString(uBytes);
+            capturedPass = Encoding.UTF8.GetString(pBytes);
+            await s.WriteAsync(new byte[] { 0x01, 0x00 }, cts.Token);
+
+            byte[] reqHead = new byte[4];
+            await s.ReadExactlyAsync(reqHead, cts.Token);
+            byte[] domLen = new byte[1];
+            await s.ReadExactlyAsync(domLen, cts.Token);
+            byte[] domBytes = new byte[domLen[0]];
+            await s.ReadExactlyAsync(domBytes, cts.Token);
+            capturedDomain = Encoding.ASCII.GetString(domBytes);
+            byte[] portBytes = new byte[2];
+            await s.ReadExactlyAsync(portBytes, cts.Token);
+
+            await s.WriteAsync(new byte[] { 0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80 }, cts.Token);
+
+            byte[] pingBuf = new byte[16];
+            int n = await s.ReadAsync(pingBuf, cts.Token);
+            if (n > 0)
+            {
+                await s.WriteAsync(pingBuf.AsMemory(0, n), cts.Token);
+            }
+        }, cts.Token);
+
+        using LocalVpsBridgeManager bridge = new();
+        (int httpPort, int socksPort) = await bridge.StartLoopbackForwarderPairForTestAsync(
+            new Uri($"socks5://testuser:testpass@127.0.0.1:{upstreamPort}"),
+            cts.Token);
+
+        Assert.True(httpPort > 0);
+        Assert.Equal(socksPort, bridge.SocksListenPort);
+
+        // 1. Test SSRF reject (0x02) on SOCKS5 listener
+        using (TcpClient ssrfClient = new())
+        {
+            await ssrfClient.ConnectAsync(IPAddress.Loopback, socksPort, cts.Token);
+            using NetworkStream ss = ssrfClient.GetStream();
+            await ss.WriteAsync(new byte[] { 0x05, 0x01, 0x00 }, cts.Token);
+            byte[] gResp = new byte[2];
+            await ss.ReadExactlyAsync(gResp, cts.Token);
+            await ss.WriteAsync(new byte[] { 0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 22 }, cts.Token);
+            byte[] rResp = new byte[10];
+            await ss.ReadExactlyAsync(rResp, cts.Token);
+            Assert.Equal(0x02, rResp[1]);
+        }
+
+        // 2. Test normal SOCKS5 domain forward with upstream credentials
+        using TcpClient client = new();
+        await client.ConnectAsync(IPAddress.Loopback, socksPort, cts.Token);
+        using NetworkStream cs = client.GetStream();
+        await cs.WriteAsync(new byte[] { 0x05, 0x01, 0x00 }, cts.Token);
+        byte[] greetResp = new byte[2];
+        await cs.ReadExactlyAsync(greetResp, cts.Token);
+        Assert.Equal([0x05, 0x00], greetResp);
+
+        byte[] hostBytes = Encoding.ASCII.GetBytes("telegram.org");
+        byte[] connectReq = new byte[7 + hostBytes.Length];
+        connectReq[0] = 0x05;
+        connectReq[1] = 0x01;
+        connectReq[2] = 0x00;
+        connectReq[3] = 0x03;
+        connectReq[4] = (byte)hostBytes.Length;
+        Buffer.BlockCopy(hostBytes, 0, connectReq, 5, hostBytes.Length);
+        connectReq[^2] = 0x01;
+        connectReq[^1] = 0xBB; // 443
+        await cs.WriteAsync(connectReq, cts.Token);
+
+        byte[] connectResp = new byte[10];
+        await cs.ReadExactlyAsync(connectResp, cts.Token);
+        Assert.Equal(0x00, connectResp[1]);
+
+        await cs.WriteAsync("HELLO"u8.ToArray(), cts.Token);
+        byte[] echo = new byte[5];
+        await cs.ReadExactlyAsync(echo, cts.Token);
+        Assert.Equal("HELLO", Encoding.ASCII.GetString(echo));
+
+        await mockServerTask;
+        Assert.Equal("telegram.org", capturedDomain);
+        Assert.Equal("testuser", capturedUser);
+        Assert.Equal("testpass", capturedPass);
+    }
+
+    [Fact]
+    public void VpsConfigParser_BuildSingBoxWholeDeviceTunConfigJson_SupportsCustomDnsAndBypass()
+    {
+        string socksOutbound = JsonSerializer.Serialize(new
+        {
+            type = "socks",
+            server = "127.0.0.1",
+            server_port = 10809,
+            version = "5"
+        });
+
+        string json = VpsConfigParser.BuildSingBoxWholeDeviceTunConfigJson(
+            socksOutbound,
+            mixedListenPort: null,
+            bypassEndpointHost: "203.0.113.10",
+            upstreamTcpOnly: true,
+            bypassProcessNames: null,
+            stealthAdapter: true,
+            primaryDns: "8.8.8.8",
+            secondaryDns: "94.140.14.14",
+            dnsBypassIps: ["77.88.8.8", "1.1.1.1"]);
+
+        using JsonDocument doc = JsonDocument.Parse(json);
+        JsonElement servers = doc.RootElement.GetProperty("dns").GetProperty("servers");
+        Assert.Equal("dns-remote", servers[0].GetProperty("tag").GetString());
+        Assert.Equal("https", servers[0].GetProperty("type").GetString());
+        Assert.Equal("8.8.8.8", servers[0].GetProperty("server").GetString());
+
+        Assert.Equal("dns-fallback", servers[1].GetProperty("tag").GetString());
+        Assert.Equal("tcp", servers[1].GetProperty("type").GetString());
+        Assert.Equal("94.140.14.14", servers[1].GetProperty("server").GetString());
+        Assert.Equal(53, servers[1].GetProperty("server_port").GetInt32());
+
+        Assert.Contains("\"77.88.8.8/32\"", json, StringComparison.Ordinal);
+        Assert.Contains("\"1.1.1.1/32\"", json, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AppDiagnosticsLog_RedactsSecretsAndTracksErrors()
+    {
+        AppDiagnosticsLog.Clear();
+        AppDiagnosticsLog.SetFileLogging(false);
+
+        string redacted = AppDiagnosticsLog.RedactSecrets(
+            "PrivateKey = ABCDEF123456= socks5://myuser:sUp3rSecret@203.0.113.5:8000 Proxy-Authorization: Basic dXNlcjpwYXNz");
+        Assert.DoesNotContain("ABCDEF123456=", redacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("sUp3rSecret", redacted, StringComparison.Ordinal);
+        Assert.DoesNotContain("dXNlcjpwYXNz", redacted, StringComparison.Ordinal);
+        Assert.Contains("myuser:***@203.0.113.5:8000", redacted, StringComparison.Ordinal);
+
+        AppDiagnosticsLog.LogError("Bridge", "Ошибка http://u:secretPass@198.51.100.1:8080");
+        Assert.Equal(1, AppDiagnosticsLog.ErrorCount);
+        IReadOnlyList<DiagnosticLogEntry> snap = AppDiagnosticsLog.Snapshot();
+        Assert.Contains(snap, e => e.Severity == DiagnosticSeverity.Error && !e.Message.Contains("secretPass", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ClaudeReadinessBenchmarkService_EvaluateScore_FlagsRussianIpAndRewardsCleanPosture()
+    {
+        ClaudeReadinessInput cleanInput = new(
+            ExternalIp: "198.51.100.40",
+            CountryCode: "NL",
+            IspOrg: "Example Host",
+            IsHostingIp: true,
+            DnsblHitsCount: 0,
+            HasGeoSplit: false,
+            Ipv6Blocked: true,
+            DnsResolverIp: "104.22.114.11",
+            DnsResolverCountry: "NL",
+            DnsSmhnrActive: true,
+            ProtectionEnabled: true,
+            KillSwitchReady: true,
+            BridgeDisconnectDelaySeconds: 3,
+            SiteGuardActive: true,
+            IsolateGuardedApps: true,
+            BridgeRunning: true,
+            TunActive: true,
+            StealthTunMode: true,
+            MaskAppGeoAndWebRtc: true,
+            IcuTimezoneReady: true,
+            TargetTimezone: "Europe/Amsterdam",
+            ForceEnglishBrowserUi: true,
+            ClaudeCodeStealthApplied: true,
+            LocalTracesCount: 0,
+            DownloadMbps: 46.3,
+            UploadMbps: 8.7,
+            AvgPingMs: 117,
+            JitterMs: 24,
+            PacketLossPercent: 0);
+
+        (int cleanScore, string cleanGrade, _, _) = ClaudeReadinessBenchmarkService.EvaluateScore(cleanInput);
+        Assert.True(cleanScore >= 90, $"Expected clean score >= 90, got {cleanScore}");
+        Assert.Equal("A+", cleanGrade);
+
+        ClaudeReadinessInput ruInput = cleanInput with
+        {
+            CountryCode = "RU",
+            ProtectionEnabled = false,
+            KillSwitchReady = false,
+            TargetTimezone = "Europe/Moscow",
+            ForceEnglishBrowserUi = false
+        };
+
+        (int ruScore, string ruGrade, string ruVerdict, IReadOnlyList<BenchmarkCheckItem> ruChecks) =
+            ClaudeReadinessBenchmarkService.EvaluateScore(ruInput);
+        Assert.True(ruScore <= 15, $"Expected RU score <= 15, got {ruScore}");
+        Assert.Equal("D", ruGrade);
+        Assert.Contains("ОПАСНО", ruVerdict, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(ruChecks, c => c.Status == BenchmarkCheckStatus.Fail && c.Title.Contains("IPv4", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void LocalVpsBridgeManager_TunUdpSupport_EnablesUdpForAwgWgSingBoxAndSocks5()
+    {
+        Assert.False(LocalVpsBridgeManager.IsUpstreamTcpOnlyKind(VpsBridgeKind.AmneziaWg));
+        Assert.False(LocalVpsBridgeManager.IsUpstreamTcpOnlyKind(VpsBridgeKind.WireGuard));
+        Assert.False(LocalVpsBridgeManager.IsUpstreamTcpOnlyKind(VpsBridgeKind.SingBoxUri));
+        Assert.False(LocalVpsBridgeManager.IsUpstreamTcpOnlyKind(VpsBridgeKind.Socks5Proxy));
+        Assert.True(LocalVpsBridgeManager.IsUpstreamTcpOnlyKind(VpsBridgeKind.HttpProxy));
+        Assert.True(LocalVpsBridgeManager.IsUpstreamTcpOnlyKind(VpsBridgeKind.SshTunnel));
+
+        System.Text.Json.Nodes.JsonObject? awgOutbound = LocalVpsBridgeManager.BuildTunUpstreamOutbound(
+            VpsBridgeKind.AmneziaWg,
+            socksPort: 10809,
+            httpPort: 10808,
+            upstreamProxyUri: null,
+            bypassIpv4: "203.0.113.10");
+        Assert.NotNull(awgOutbound);
+        Assert.Equal("socks", awgOutbound!["type"]?.GetValue<string>());
+        Assert.Equal("127.0.0.1", awgOutbound["server"]?.GetValue<string>());
+        Assert.Equal(10809, awgOutbound["server_port"]?.GetValue<int>());
+        Assert.Equal("5", awgOutbound["version"]?.GetValue<string>());
+
+        System.Text.Json.Nodes.JsonObject? socksOutbound = LocalVpsBridgeManager.BuildTunUpstreamOutbound(
+            VpsBridgeKind.Socks5Proxy,
+            socksPort: 10809,
+            httpPort: 10808,
+            upstreamProxyUri: new Uri("socks5://u%3A1:p%40ss@203.0.113.20:8000"),
+            bypassIpv4: "203.0.113.20");
+        Assert.NotNull(socksOutbound);
+        Assert.Equal("socks", socksOutbound!["type"]?.GetValue<string>());
+        Assert.Equal("203.0.113.20", socksOutbound["server"]?.GetValue<string>());
+        Assert.Equal(8000, socksOutbound["server_port"]?.GetValue<int>());
+        Assert.Equal("5", socksOutbound["version"]?.GetValue<string>());
+        Assert.Equal("u:1", socksOutbound["username"]?.GetValue<string>());
+        Assert.Equal("p@ss", socksOutbound["password"]?.GetValue<string>());
     }
 }

@@ -55,6 +55,15 @@ public sealed class GuardConfig
     public string? PreviousManualProxyOverride { get; set; }
     public string? ActiveVpsBridgeProfileId { get; set; }
     public List<VpsBridgeProfile> VpsBridgeProfiles { get; set; } = [];
+    public bool BridgeAutoConnectOnStart { get; set; }
+    public bool StartMinimizedToTray { get; set; } = true;
+    public bool AutoCheckUpdates { get; set; } = true;
+    public bool EnableFileLogging { get; set; }
+    public bool BridgeSoftKillSwitch { get; set; } = true;
+    public int BridgeDisconnectDelaySeconds { get; set; } = 3;
+    public string BridgePrimaryDns { get; set; } = "1.1.1.1";
+    public string BridgeSecondaryDns { get; set; } = "1.0.0.1";
+    public List<string> BridgeDnsBypassIps { get; set; } = [];
 
     public bool IsAppRoutedThroughBridge(GuardedApp app) =>
         VpsBridgeEnabled && (BridgeApplyToAllApps || app.UseVpsBridge);

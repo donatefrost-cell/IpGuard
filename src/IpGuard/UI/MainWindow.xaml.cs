@@ -297,6 +297,8 @@ public partial class MainWindow : Window
         _daemon.IpStatusUpdated += _ => Dispatcher.BeginInvoke(ScheduleRefresh);
         _daemon.StateChanged += () => Dispatcher.BeginInvoke(ScheduleRefresh);
         _daemon.BridgeManager.StateChanged += () => Dispatcher.BeginInvoke(ScheduleRefresh);
+        AppDiagnosticsLog.EntryAdded += OnDiagnosticEntryAdded;
+        Closed += (_, _) => AppDiagnosticsLog.EntryAdded -= OnDiagnosticEntryAdded;
 
         Loaded += async (_, _) =>
         {
@@ -683,6 +685,7 @@ public partial class MainWindow : Window
         TabAppsCountText.Text = cfg.GuardedApps.Count(a => a.Enabled).ToString();
         TabVpnCountText.Text = cfg.VpnClients.Count(v => v.Enabled).ToString();
         TabSitesCountText.Text = cfg.GetEffectiveGuardedDomains().Count.ToString();
+        UpdateHeaderErrorBadge();
 
         // Window icon (only regenerate when state actually changes)
         ShieldVisualState visual = !cfg.ProtectionEnabled
@@ -2498,7 +2501,8 @@ public partial class MainWindow : Window
         }
 
         string exePath = Environment.ProcessPath ?? string.Empty;
-        if (!ElevationHelper.SetAutoStartScheduledTask(desired, exePath, out string? error))
+        GuardConfig currentCfg = _daemon.ConfigSnapshot;
+        if (!ElevationHelper.SetAutoStartScheduledTask(desired, exePath, out string? error, currentCfg.StartMinimizedToTray))
         {
             AutoStartCheck.IsChecked = !desired;
             System.Windows.MessageBox.Show(this, $"Не удалось настроить автозапуск: {error}", "Ошибка", MessageBoxButton.OK, MessageBoxImage.Error);
@@ -3039,6 +3043,7 @@ public partial class MainWindow : Window
             string geoPart = bridgeGeo is not null ? $" • {bridgeGeo.CountryCode} ({bridgeGeo.IanaTimezone})" : string.Empty;
             string ipPart = !string.IsNullOrWhiteSpace(exitIp) ? $" • IP {exitIp}" : string.Empty;
             VpsBridgeHeroSubtitle.Text = $"{tunPart}127.0.0.1:{port}{socksPart}{ipPart}{geoPart}";
+            VpsBridgeHeroSubtitle.ToolTip = VpsBridgeHeroSubtitle.Text;
 
             ToggleVpsBridgeRunButton.Content = "Отключить";
             ToggleVpsBridgeRunButton.Style = FindResource("DangerButton") as Style;
@@ -3054,6 +3059,7 @@ public partial class MainWindow : Window
             VpsBridgeHeroSubtitle.Text = activeProfile is not null
                 ? $"{activeProfile.EndpointSummary} • нажмите «Подключить»"
                 : "Добавьте .conf или ключ ниже";
+            VpsBridgeHeroSubtitle.ToolTip = VpsBridgeHeroSubtitle.Text;
 
             ToggleVpsBridgeRunButton.Content = "Подключить";
             ToggleVpsBridgeRunButton.Style = FindResource("PrimaryButton") as Style;
@@ -3069,6 +3075,7 @@ public partial class MainWindow : Window
             VpsBridgeHeroSubtitle.Text = activeProfile is not null
                 ? activeProfile.EndpointSummary
                 : "Добавьте .conf (AmneziaWG) или ссылку ниже";
+            VpsBridgeHeroSubtitle.ToolTip = VpsBridgeHeroSubtitle.Text;
 
             ToggleVpsBridgeRunButton.Content = "Подключить";
             ToggleVpsBridgeRunButton.Style = FindResource("PrimaryButton") as Style;
@@ -3187,8 +3194,13 @@ public partial class MainWindow : Window
             {
                 if (_daemon.BridgeManager.IsRunning || _daemon.BridgeManager.IsTunActive)
                 {
-                    ShowVpsBridgeBanner("Закрываю защищённые программы и жду 3 сек перед отключением VPN (защита от утечек)...");
-                    await _daemon.StopBridgeSafelyAsync();
+                    int sec = Math.Clamp(cfg.BridgeDisconnectDelaySeconds, 0, 15);
+                    ShowVpsBridgeBanner(sec > 0
+                        ? $"Закрываю защищённые программы и жду {sec} с перед отключением VPN (защита от утечек)..."
+                        : "Закрываю защищённые программы перед отключением VPN...");
+                    await _daemon.StopBridgeSafelyAsync(onCountdownTick: remainingSec =>
+                        Dispatcher.BeginInvoke(() => ShowVpsBridgeBanner(
+                            $"Закрываю защищённые программы и жду {remainingSec} с перед отключением VPN (защита от утечек)...")));
                 }
 
                 cfg = _daemon.ConfigSnapshot;
@@ -3340,10 +3352,15 @@ public partial class MainWindow : Window
         if (_daemon.BridgeManager.IsRunning)
         {
             ToggleVpsBridgeRunButton.IsEnabled = false;
-            ShowVpsBridgeBanner("Закрываю защищённые программы и жду 3 сек перед отключением VPN (защита от утечек)...");
+            int sec = Math.Clamp(_daemon.ConfigSnapshot.BridgeDisconnectDelaySeconds, 0, 15);
+            ShowVpsBridgeBanner(sec > 0
+                ? $"Закрываю защищённые программы и жду {sec} с перед отключением VPN (защита от утечек)..."
+                : "Закрываю защищённые программы перед отключением VPN...");
             try
             {
-                await _daemon.StopBridgeSafelyAsync();
+                await _daemon.StopBridgeSafelyAsync(onCountdownTick: remainingSec =>
+                    Dispatcher.BeginInvoke(() => ShowVpsBridgeBanner(
+                        $"Закрываю защищённые программы и жду {remainingSec} с перед отключением VPN (защита от утечек)...")));
                 ShowVpsBridgeBanner("Локальный мост VPS и TUN остановлены (Kill Switch защитил активные программы).");
             }
             finally
@@ -3559,8 +3576,14 @@ public partial class MainWindow : Window
             }
             else
             {
-                ShowVpsBridgeBanner("Закрываю защищённые программы и жду 3 сек перед отключением «Весь трафик устройства»...");
-                (bool ok, _, string msg) = await _daemon.SetBridgeWholeDeviceModeAsync(false);
+                int sec = Math.Clamp(cfg.BridgeDisconnectDelaySeconds, 0, 15);
+                ShowVpsBridgeBanner(sec > 0
+                    ? $"Закрываю защищённые программы и жду {sec} с перед отключением «Весь трафик устройства»..."
+                    : "Закрываю защищённые программы перед отключением «Весь трафик устройства»...");
+                (bool ok, _, string msg) = await _daemon.SetBridgeWholeDeviceModeAsync(
+                    false,
+                    onCountdownTick: remainingSec => Dispatcher.BeginInvoke(() => ShowVpsBridgeBanner(
+                        $"Закрываю защищённые программы и жду {remainingSec} с перед отключением «Весь трафик устройства»...")));
                 ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok);
             }
         }
@@ -3594,5 +3617,109 @@ public partial class MainWindow : Window
         {
             ShowVpsBridgeBanner($"Не удалось открыть ссылку {deepLink}: {ex.Message}", isError: true);
         }
+    }
+
+    private void OnDiagnosticEntryAdded(DiagnosticLogEntry entry)
+    {
+        if (entry.Severity == DiagnosticSeverity.Error)
+        {
+            _ = Dispatcher.BeginInvoke(UpdateHeaderErrorBadge);
+        }
+    }
+
+    private void UpdateHeaderErrorBadge()
+    {
+        int errs = AppDiagnosticsLog.ErrorCount;
+        if (errs > 0)
+        {
+            HeaderErrorBadge.Visibility = Visibility.Visible;
+            HeaderErrorCountText.Text = errs > 99 ? "99+" : errs.ToString();
+        }
+        else
+        {
+            HeaderErrorBadge.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void OpenDiagnosticsLogs_Click(object sender, RoutedEventArgs e)
+    {
+        DiagnosticsLogWindow win = new(_daemon) { Owner = this };
+        win.Show();
+    }
+
+    private void OpenClaudeBenchmark_Click(object sender, RoutedEventArgs e)
+    {
+        ClaudeBenchmarkWindow win = new(_daemon) { Owner = this };
+        win.Show();
+    }
+
+    private async void OpenVpnSettings_Click(object sender, RoutedEventArgs e)
+    {
+        GuardConfig cfg = _daemon.ConfigSnapshot;
+        VpnBridgeSettingsDialog dlg = new(cfg) { Owner = this };
+        if (dlg.ShowDialog() != true)
+        {
+            return;
+        }
+
+        bool weakeningSecurity = cfg.ProtectionEnabled &&
+            ((cfg.BridgeSoftKillSwitch && !dlg.BridgeSoftKillSwitch) ||
+             dlg.BridgeDisconnectDelaySeconds < cfg.BridgeDisconnectDelaySeconds);
+        if (weakeningSecurity && !EnsureAuthorizedForSensitiveChange("Ослабление KillSwitch или уменьшение таймера отключения моста"))
+        {
+            return;
+        }
+
+        bool dnsChanged =
+            !string.Equals(cfg.BridgePrimaryDns, dlg.BridgePrimaryDns, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(cfg.BridgeSecondaryDns, dlg.BridgeSecondaryDns, StringComparison.OrdinalIgnoreCase) ||
+            !cfg.BridgeDnsBypassIps.SequenceEqual(dlg.BridgeDnsBypassIps, StringComparer.OrdinalIgnoreCase);
+
+        bool startupChanged =
+            cfg.StartWithWindows != dlg.StartWithWindows ||
+            cfg.StartMinimizedToTray != dlg.StartMinimizedToTray;
+
+        if (startupChanged && ElevationHelper.IsAdministrator())
+        {
+            string exePath = Environment.ProcessPath ?? string.Empty;
+            if (!ElevationHelper.SetAutoStartScheduledTask(dlg.StartWithWindows, exePath, out string? taskErr, dlg.StartMinimizedToTray))
+            {
+                ShowVpsBridgeBanner($"Не удалось обновить автозапуск: {taskErr}", isError: true);
+            }
+        }
+        else if (startupChanged && !ElevationHelper.IsAdministrator())
+        {
+            ShowVpsBridgeBanner("Настройки автозапуска сохранены, но для задачи Windows без UAC нужен запуск от администратора.");
+        }
+
+        cfg.StartWithWindows = dlg.StartWithWindows;
+        cfg.StartMinimizedToTray = dlg.StartMinimizedToTray;
+        cfg.BridgeAutoConnectOnStart = dlg.BridgeAutoConnectOnStart;
+        cfg.AutoCheckUpdates = dlg.AutoCheckUpdates;
+        cfg.EnableFileLogging = dlg.EnableFileLogging;
+        cfg.BridgeSoftKillSwitch = dlg.BridgeSoftKillSwitch;
+        cfg.BridgeDisconnectDelaySeconds = dlg.BridgeDisconnectDelaySeconds;
+        cfg.BridgePrimaryDns = dlg.BridgePrimaryDns;
+        cfg.BridgeSecondaryDns = dlg.BridgeSecondaryDns;
+        cfg.BridgeDnsBypassIps = dlg.BridgeDnsBypassIps;
+
+        await _daemon.ApplyConfigAsync(cfg);
+
+        if (dnsChanged && _daemon.BridgeManager.IsTunActive)
+        {
+            ShowVpsBridgeBanner("Применяю новые DNS-настройки к TUN (без утечек)...");
+            (bool ok, string msg) = await _daemon.ReloadWholeDeviceTunIfActiveAsync();
+            ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok);
+        }
+        else
+        {
+            ShowVpsBridgeBanner(
+                $"Настройки VPN сохранены (пауза: {cfg.BridgeDisconnectDelaySeconds} с, DNS: {cfg.BridgePrimaryDns}" +
+                (string.IsNullOrWhiteSpace(cfg.BridgeSecondaryDns) ? "" : $", {cfg.BridgeSecondaryDns}") +
+                ").",
+                isSuccess: true);
+        }
+
+        RefreshAll();
     }
 }

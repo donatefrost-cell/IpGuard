@@ -415,6 +415,7 @@ public sealed class GuardDaemon : IDisposable
             : NullProcessEnvironmentInspector.Instance);
         _bridgeManager = bridgeManager ?? new LocalVpsBridgeManager();
         _bridgeManager.StateChanged += OnBridgeManagerStateChanged;
+        _bridgeManager.DiagnosticLogged += OnBridgeDiagnosticLogged;
         _geoLookup = geoLookup ?? GeoIpLookup.LookupAsync;
         _hasActiveVpnTunnel = hasActiveVpnTunnel ?? (() => WindowsFirewallManager.DiscoverActiveVpnAddresses().Count > 0);
         _siteGuardProxy = siteGuardProxy;
@@ -2783,6 +2784,7 @@ public sealed class GuardDaemon : IDisposable
             _lastSiteIpBlockedCheckedUtc = DateTime.MinValue;
             _lastTzLeakStates.Clear();
             _configStore.Save(_config);
+            AppDiagnosticsLog.SetFileLogging(_config.EnableFileLogging);
             _ = EnsureIcuTimezoneDirIfMasked(
                 ResolveTargetTimezone(_config, GetEffectiveVpnGeoLocked()),
                 _config.MaskAppGeoAndWebRtc);
@@ -3701,6 +3703,15 @@ public sealed class GuardDaemon : IDisposable
 
     private void Log(ActivityLevel level, string message)
     {
+        AddUiActivityLogOnly(level, message);
+        DiagnosticSeverity sev = level is ActivityLevel.Block or ActivityLevel.Warn
+            ? DiagnosticSeverity.Warning
+            : DiagnosticSeverity.Info;
+        AppDiagnosticsLog.Log(sev, "Protection", message);
+    }
+
+    private void AddUiActivityLogOnly(ActivityLevel level, string message)
+    {
         ActivityLogEntry entry = new(DateTime.Now, level, message);
         lock (_logs)
         {
@@ -3712,6 +3723,14 @@ public sealed class GuardDaemon : IDisposable
         }
 
         ActivityLogged?.Invoke(entry);
+    }
+
+    private void OnBridgeDiagnosticLogged(string severity, string message)
+    {
+        ActivityLevel level = severity.Equals("Error", StringComparison.OrdinalIgnoreCase)
+            ? ActivityLevel.Block
+            : (severity.Equals("Warning", StringComparison.OrdinalIgnoreCase) ? ActivityLevel.Warn : ActivityLevel.Info);
+        AddUiActivityLogOnly(level, message);
     }
 
     private static GuardedApp CloneApp(GuardedApp a) => new()
@@ -3810,7 +3829,16 @@ public sealed class GuardDaemon : IDisposable
             PreviousManualProxyServer = src.PreviousManualProxyServer,
             PreviousManualProxyOverride = src.PreviousManualProxyOverride,
             ActiveVpsBridgeProfileId = src.ActiveVpsBridgeProfileId,
-            VpsBridgeProfiles = src.VpsBridgeProfiles.Select(CloneVpsBridgeProfile).ToList()
+            VpsBridgeProfiles = src.VpsBridgeProfiles.Select(CloneVpsBridgeProfile).ToList(),
+            BridgeAutoConnectOnStart = src.BridgeAutoConnectOnStart,
+            StartMinimizedToTray = src.StartMinimizedToTray,
+            AutoCheckUpdates = src.AutoCheckUpdates,
+            EnableFileLogging = src.EnableFileLogging,
+            BridgeSoftKillSwitch = src.BridgeSoftKillSwitch,
+            BridgeDisconnectDelaySeconds = Math.Clamp(src.BridgeDisconnectDelaySeconds, 0, 15),
+            BridgePrimaryDns = src.BridgePrimaryDns,
+            BridgeSecondaryDns = src.BridgeSecondaryDns,
+            BridgeDnsBypassIps = [.. src.BridgeDnsBypassIps]
         };
         cloned.SyncFlatGuardedDomainsFromFolders();
         return cloned;
@@ -3843,10 +3871,16 @@ public sealed class GuardDaemon : IDisposable
 
         IReadOnlyList<string> bypassExes;
         bool stealthTun;
+        string primaryDns;
+        string secondaryDns;
+        IReadOnlyList<string> dnsBypassIps;
         lock (_stateLock)
         {
             bypassExes = GetEffectiveTunBypassExesLocked();
             stealthTun = _config.BridgeStealthTunMode;
+            primaryDns = _config.BridgePrimaryDns;
+            secondaryDns = _config.BridgeSecondaryDns;
+            dnsBypassIps = [.. _config.BridgeDnsBypassIps];
         }
 
         _ignoreNetworkTransitionUntilUtc = _utcNow().AddSeconds(5);
@@ -3883,7 +3917,10 @@ public sealed class GuardDaemon : IDisposable
                 bypassExes,
                 stealthTun,
                 restartIfActive: true,
-                ct).ConfigureAwait(false);
+                primaryDns: primaryDns,
+                secondaryDns: secondaryDns,
+                dnsBypassIps: dnsBypassIps,
+                ct: ct).ConfigureAwait(false);
             lock (_stateLock)
             {
                 _wasWholeDeviceTunActive = _bridgeManager.IsTunActive;
@@ -3908,11 +3945,17 @@ public sealed class GuardDaemon : IDisposable
         bool wholeDevice;
         IReadOnlyList<string> bypassExes;
         bool stealthTun;
+        string primaryDns;
+        string secondaryDns;
+        IReadOnlyList<string> dnsBypassIps;
         lock (_stateLock)
         {
             wholeDevice = _config.BridgeWholeDeviceMode;
             bypassExes = GetEffectiveTunBypassExesLocked();
             stealthTun = _config.BridgeStealthTunMode;
+            primaryDns = _config.BridgePrimaryDns;
+            secondaryDns = _config.BridgeSecondaryDns;
+            dnsBypassIps = [.. _config.BridgeDnsBypassIps];
         }
         _ignoreNetworkTransitionUntilUtc = _utcNow().AddSeconds(5);
         _switchingWholeDeviceMode = true;
@@ -3940,7 +3983,10 @@ public sealed class GuardDaemon : IDisposable
                     bypassExes,
                     stealthTun,
                     restartIfActive: false,
-                    ct).ConfigureAwait(false);
+                    primaryDns: primaryDns,
+                    secondaryDns: secondaryDns,
+                    dnsBypassIps: dnsBypassIps,
+                    ct: ct).ConfigureAwait(false);
                 tunActive = tunOk && _bridgeManager.IsTunActive;
                 msg = tunActive
                     ? $"{msg} • TUN для всего ПК ({_bridgeManager.ActiveTunInterfaceName})"
@@ -3976,7 +4022,8 @@ public sealed class GuardDaemon : IDisposable
     public async Task<(bool Ok, bool TunActive, string Message)> SetBridgeWholeDeviceModeAsync(
         bool enable,
         CancellationToken ct = default,
-        TimeSpan? safeWaitOverride = null)
+        TimeSpan? safeWaitOverride = null,
+        Action<int>? onCountdownTick = null)
     {
         _switchingWholeDeviceMode = true;
         try
@@ -3990,11 +4037,11 @@ public sealed class GuardDaemon : IDisposable
                 {
                     hadTunOrProxy = _bridgeManager.IsTunActive || _config.OwnedManualSystemProxy;
                     protectionOn = _config.ProtectionEnabled;
-                    configuredDelay = _config.VpnActionDelaySeconds;
+                    configuredDelay = _config.BridgeDisconnectDelaySeconds;
                 }
 
                 TimeSpan safeWait = protectionOn && hadTunOrProxy
-                    ? (safeWaitOverride ?? TimeSpan.FromSeconds(Math.Clamp(Math.Max(3, configuredDelay), 3, 15)))
+                    ? (safeWaitOverride ?? TimeSpan.FromSeconds(Math.Clamp(configuredDelay, 0, 15)))
                     : TimeSpan.FromMilliseconds(150);
 
                 _ignoreNetworkTransitionUntilUtc = _utcNow().Add(safeWait).AddSeconds(4);
@@ -4011,11 +4058,14 @@ public sealed class GuardDaemon : IDisposable
                             shouldDelayTeardown = true;
                         }
 
-                        foreach (GuardedApp app in _config.GuardedApps.Where(a => a.Enabled))
+                        if (_config.BridgeSoftKillSwitch)
                         {
-                            if (_config.IsAppRoutedThroughBridge(app) || _config.BridgeApplyToAllApps)
+                            foreach (GuardedApp app in _config.GuardedApps.Where(a => a.Enabled))
                             {
-                                TryApplyBridgeOnlyFirewall(app);
+                                if (_config.IsAppRoutedThroughBridge(app) || _config.BridgeApplyToAllApps)
+                                {
+                                    TryApplyBridgeOnlyFirewall(app);
+                                }
                             }
                         }
 
@@ -4032,7 +4082,7 @@ public sealed class GuardDaemon : IDisposable
                         Log(ActivityLevel.Info, $"Закрываю защищённые программы и жду {(int)Math.Ceiling(safeWait.TotalSeconds)} с перед отключением режима «Весь трафик устройства»...");
                     }
 
-                    await WaitForGuardedAppsShutdownAsync(safeWait, ct).ConfigureAwait(false);
+                    await WaitForGuardedAppsShutdownAsync(safeWait, ct, onCountdownTick).ConfigureAwait(false);
                 }
 
                 await _bridgeManager.SetWholeDeviceTunAsync(false, ct: ct).ConfigureAwait(false);
@@ -4053,6 +4103,9 @@ public sealed class GuardDaemon : IDisposable
             bool isRunning;
             IReadOnlyList<string> bypassExes;
             bool stealthTun;
+            string primaryDns;
+            string secondaryDns;
+            IReadOnlyList<string> dnsBypassIps;
             lock (_stateLock)
             {
                 _config.BridgeWholeDeviceMode = true;
@@ -4061,6 +4114,9 @@ public sealed class GuardDaemon : IDisposable
                 isRunning = _bridgeManager.IsRunning;
                 bypassExes = GetEffectiveTunBypassExesLocked();
                 stealthTun = _config.BridgeStealthTunMode;
+                primaryDns = _config.BridgePrimaryDns;
+                secondaryDns = _config.BridgeSecondaryDns;
+                dnsBypassIps = [.. _config.BridgeDnsBypassIps];
             }
 
             if (!isRunning)
@@ -4081,7 +4137,10 @@ public sealed class GuardDaemon : IDisposable
                 bypassExes,
                 stealthTun,
                 restartIfActive: false,
-                ct).ConfigureAwait(false);
+                primaryDns: primaryDns,
+                secondaryDns: secondaryDns,
+                dnsBypassIps: dnsBypassIps,
+                ct: ct).ConfigureAwait(false);
 
             lock (_stateLock)
             {
@@ -4106,14 +4165,17 @@ public sealed class GuardDaemon : IDisposable
         }
     }
 
-    public async Task StopBridgeSafelyAsync(CancellationToken ct = default, TimeSpan? safeWaitOverride = null)
+    public async Task StopBridgeSafelyAsync(
+        CancellationToken ct = default,
+        TimeSpan? safeWaitOverride = null,
+        Action<int>? onCountdownTick = null)
     {
         TimeSpan safeWait;
         lock (_stateLock)
         {
             bool needSafeWait = _config.ProtectionEnabled && (_bridgeManager.IsRunning || _bridgeManager.IsTunActive);
             safeWait = needSafeWait
-                ? (safeWaitOverride ?? TimeSpan.FromSeconds(Math.Clamp(Math.Max(3, _config.VpnActionDelaySeconds), 3, 15)))
+                ? (safeWaitOverride ?? TimeSpan.FromSeconds(Math.Clamp(_config.BridgeDisconnectDelaySeconds, 0, 15)))
                 : TimeSpan.FromMilliseconds(150);
         }
 
@@ -4134,7 +4196,7 @@ public sealed class GuardDaemon : IDisposable
                 Log(ActivityLevel.Info, $"Закрываю защищённые программы и жду {(int)Math.Ceiling(safeWait.TotalSeconds)} с перед отключением моста VPS...");
             }
 
-            await WaitForGuardedAppsShutdownAsync(safeWait, ct).ConfigureAwait(false);
+            await WaitForGuardedAppsShutdownAsync(safeWait, ct, onCountdownTick).ConfigureAwait(false);
             await _bridgeManager.StopAsync(ct).ConfigureAwait(false);
 
             lock (_stateLock)
@@ -4216,6 +4278,11 @@ public sealed class GuardDaemon : IDisposable
 
     private bool SyncBridgeSystemProxyLocked(bool forceOff = false)
     {
+        if (!forceOff && _switchingWholeDeviceMode)
+        {
+            return false;
+        }
+
         bool shouldApplyManualSystemProxy = !forceOff &&
                                             !_disposed &&
                                             _config.VpsBridgeEnabled &&
@@ -4290,7 +4357,10 @@ public sealed class GuardDaemon : IDisposable
         return ok;
     }
 
-    private async Task WaitForGuardedAppsShutdownAsync(TimeSpan waitDuration, CancellationToken ct)
+    private async Task WaitForGuardedAppsShutdownAsync(
+        TimeSpan waitDuration,
+        CancellationToken ct,
+        Action<int>? onCountdownTick = null)
     {
         if (waitDuration <= TimeSpan.Zero)
         {
@@ -4298,6 +4368,7 @@ public sealed class GuardDaemon : IDisposable
         }
 
         DateTime deadlineUtc = _utcNow().Add(waitDuration);
+        int lastReportedSec = -1;
         while (true)
         {
             SweepAndKillTargetedBridgeAppsLocked();
@@ -4306,6 +4377,13 @@ public sealed class GuardDaemon : IDisposable
             if (remaining <= TimeSpan.Zero)
             {
                 break;
+            }
+
+            int secLeft = (int)Math.Ceiling(remaining.TotalSeconds);
+            if (secLeft > 0 && secLeft != lastReportedSec)
+            {
+                lastReportedSec = secLeft;
+                try { onCountdownTick?.Invoke(secLeft); } catch { }
             }
 
             TimeSpan step = remaining > TimeSpan.FromMilliseconds(200)
@@ -4321,7 +4399,7 @@ public sealed class GuardDaemon : IDisposable
     {
         lock (_stateLock)
         {
-            if (!_config.ProtectionEnabled)
+            if (!_config.ProtectionEnabled || !_config.BridgeSoftKillSwitch)
             {
                 return;
             }
@@ -4357,6 +4435,11 @@ public sealed class GuardDaemon : IDisposable
     private bool EnforceBridgeStopKillSwitchLocked(bool ignoreVpsBridgeEnabledFlag = false)
     {
         if (!_config.ProtectionEnabled || (!ignoreVpsBridgeEnabledFlag && !_config.VpsBridgeEnabled))
+        {
+            return false;
+        }
+
+        if (!_config.BridgeSoftKillSwitch)
         {
             return false;
         }
@@ -4410,6 +4493,7 @@ public sealed class GuardDaemon : IDisposable
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _pollTimer?.Dispose();
         _bridgeManager.StateChanged -= OnBridgeManagerStateChanged;
+        _bridgeManager.DiagnosticLogged -= OnBridgeDiagnosticLogged;
         lock (_stateLock)
         {
             _ = SyncBridgeSystemProxyLocked(forceOff: true);

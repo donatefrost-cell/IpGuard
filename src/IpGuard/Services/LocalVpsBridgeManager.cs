@@ -33,11 +33,14 @@ public sealed class LocalVpsBridgeManager : IDisposable
     private bool _isTunActive;
     private CancellationTokenSource? _runCts;
     private TcpListener? _listener;
+    private TcpListener? _socksListener;
     private Task? _acceptLoopTask;
+    private Task? _socksAcceptLoopTask;
     private Process? _engineProcess;
     private Process? _tunProcess;
     private string? _tempRunDir;
     private string? _tunRunDir;
+    private Uri? _activeUpstreamProxyUri;
 
     public LocalVpsBridgeManager()
     {
@@ -78,6 +81,23 @@ public sealed class LocalVpsBridgeManager : IDisposable
     public VpnGeoProfile? LastBridgeGeo { get; private set; }
 
     public event Action? StateChanged;
+    public event Action<string, string>? DiagnosticLogged;
+
+    private void EmitDiagnostic(string severity, string message)
+    {
+        DiagnosticSeverity sev = severity.Equals("Error", StringComparison.OrdinalIgnoreCase)
+            ? DiagnosticSeverity.Error
+            : (severity.Equals("Warning", StringComparison.OrdinalIgnoreCase) ? DiagnosticSeverity.Warning : DiagnosticSeverity.Info);
+        AppDiagnosticsLog.Log(sev, "Bridge", message);
+        try
+        {
+            DiagnosticLogged?.Invoke(severity, message);
+        }
+        catch
+        {
+            // Ignore listener failure.
+        }
+    }
 
     public async Task<(bool Ok, string? ExitIp, string Message)> StartAsync(VpsBridgeProfile profile, CancellationToken ct = default)
     {
@@ -223,7 +243,8 @@ public sealed class LocalVpsBridgeManager : IDisposable
                     case VpsBridgeKind.HttpProxy:
                     case VpsBridgeKind.Socks5Proxy:
                     {
-                        StartLoopbackAdapterLocked(parsed.ProxyUri!, httpPort, runDir, profile.Id, profile.Name, proc: null, cts);
+                        StartLoopbackAdapterLocked(parsed.ProxyUri!, httpPort, runDir, profile.Id, profile.Name, proc: null, cts, socksPort: socksPort);
+                        StartLoopbackSocks5AdapterLocked(parsed.ProxyUri!, socksPort, cts);
                         started = true;
                         break;
                     }
@@ -281,14 +302,17 @@ public sealed class LocalVpsBridgeManager : IDisposable
             {
                 cts.Dispose();
                 TryDeleteDirectory(runDir);
+                string finalErr = startErr ?? "Не удалось запустить мост VPS.";
+                EmitDiagnostic("Error", finalErr);
                 StateChanged?.Invoke();
-                return (false, null, startErr ?? "Не удалось запустить мост VPS.");
+                return (false, null, finalErr);
             }
 
             lock (_sync)
             {
                 ActiveKind = parsed.Kind;
                 ActiveEndpointHost = ExtractHostOnly(parsed);
+                _activeUpstreamProxyUri = parsed.ProxyUri;
                 LastTunError = null;
             }
         }
@@ -310,6 +334,17 @@ public sealed class LocalVpsBridgeManager : IDisposable
         }
 
         return (true, null, $"Мост запущен (127.0.0.1:{ListenPort}), но внешний IP пока не ответил: {check.ErrorMessage ?? "проверьте соединение"}.");
+    }
+
+    public Task<(int HttpPort, int SocksPort)> StartLoopbackForwarderPairForTestAsync(Uri upstreamProxyUri, CancellationToken ct = default)
+    {
+        Stop();
+        int httpPort = AllocateFreeLoopbackPort();
+        int socksPort = AllocateFreeLoopbackPort(exclude: httpPort);
+        CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        StartLoopbackAdapterLocked(upstreamProxyUri, httpPort, tempDir: null, "test", "Test", proc: null, cts, socksPort);
+        StartLoopbackSocks5AdapterLocked(upstreamProxyUri, socksPort, cts);
+        return Task.FromResult((httpPort, socksPort));
     }
 
     public Task<int> StartLoopbackForwarderForTestAsync(Uri upstreamProxyUri, CancellationToken ct = default)
@@ -413,6 +448,9 @@ public sealed class LocalVpsBridgeManager : IDisposable
         IEnumerable<string>? bypassProcessNames = null,
         bool stealthAdapter = true,
         bool restartIfActive = false,
+        string? primaryDns = null,
+        string? secondaryDns = null,
+        IEnumerable<string>? dnsBypassIps = null,
         CancellationToken ct = default)
     {
         if (!enable)
@@ -515,6 +553,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
             int httpPort;
             int socksPort;
             VpsBridgeKind? kind;
+            Uri? upstreamProxyUri;
             lock (_sync)
             {
                 if (!_isRunning || (_engineProcess is not null && SafeHasExited(_engineProcess)))
@@ -526,31 +565,18 @@ public sealed class LocalVpsBridgeManager : IDisposable
                 httpPort = ListenPort;
                 socksPort = SocksListenPort;
                 kind = ActiveKind;
+                upstreamProxyUri = _activeUpstreamProxyUri;
             }
 
             string enginesDir = BridgeEngineDownloader.GetEnginesDirectory();
-            bool upstreamTcpOnly = kind != VpsBridgeKind.SingBoxUri;
-            JsonObject upstreamOutbound;
-            if (socksPort > 0)
-            {
-                upstreamOutbound = new JsonObject
-                {
-                    ["type"] = "socks",
-                    ["server"] = "127.0.0.1",
-                    ["server_port"] = socksPort,
-                    ["version"] = "5"
-                };
-            }
-            else if (httpPort > 0)
-            {
-                upstreamOutbound = new JsonObject
-                {
-                    ["type"] = "http",
-                    ["server"] = "127.0.0.1",
-                    ["server_port"] = httpPort
-                };
-            }
-            else
+            bool upstreamTcpOnly = IsUpstreamTcpOnlyKind(kind);
+            JsonObject? upstreamOutbound = BuildTunUpstreamOutbound(
+                kind,
+                socksPort,
+                httpPort,
+                upstreamProxyUri,
+                bypassIp);
+            if (upstreamOutbound is null)
             {
                 LastTunError = "Локальный порт моста не инициализирован.";
                 return (false, LastTunError);
@@ -562,7 +588,10 @@ public sealed class LocalVpsBridgeManager : IDisposable
                 bypassEndpointHost: bypassIp,
                 upstreamTcpOnly: upstreamTcpOnly,
                 bypassProcessNames: bypassProcessNames,
-                stealthAdapter: stealthAdapter);
+                stealthAdapter: stealthAdapter,
+                primaryDns: primaryDns,
+                secondaryDns: secondaryDns,
+                dnsBypassIps: dnsBypassIps);
 
             // Stop previous TUN only right before spawning the replacement process.
             StopTunProcessInternal();
@@ -582,6 +611,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
                     TryDeleteDirectory(tunDir);
                     string err = FormatStartFailure($"Не удалось поднять TUN-интерфейс {ifaceName}.", errors);
                     LastTunError = err;
+                    EmitDiagnostic("Error", err);
                     return (false, err);
                 }
 
@@ -718,6 +748,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
         Process? proc;
         Process? tunProc;
         TcpListener? listener;
+        TcpListener? socksListener;
         CancellationTokenSource? cts;
         string? runDir;
         string? tunDir;
@@ -730,6 +761,8 @@ public sealed class LocalVpsBridgeManager : IDisposable
             _tunProcess = null;
             listener = _listener;
             _listener = null;
+            socksListener = _socksListener;
+            _socksListener = null;
             cts = _runCts;
             _runCts = null;
             runDir = _tempRunDir;
@@ -745,6 +778,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
             ActiveProfileName = null;
             ActiveEndpointHost = null;
             ActiveKind = null;
+            _activeUpstreamProxyUri = null;
             LastBridgeExitIp = null;
             LastBridgeGeo = null;
         }
@@ -753,6 +787,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
         TryDeleteDirectory(tunDir);
         try { cts?.Cancel(); } catch { }
         try { listener?.Stop(); } catch { }
+        try { socksListener?.Stop(); } catch { }
         SafeKillProcess(proc);
         try { cts?.Dispose(); } catch { }
         TryDeleteDirectory(runDir);
@@ -760,6 +795,73 @@ public sealed class LocalVpsBridgeManager : IDisposable
     }
 
     public void Dispose() => Stop();
+
+    internal static bool IsUpstreamTcpOnlyKind(VpsBridgeKind? kind) =>
+        kind is VpsBridgeKind.HttpProxy or VpsBridgeKind.SshTunnel;
+
+    internal static JsonObject? BuildTunUpstreamOutbound(
+        VpsBridgeKind? kind,
+        int socksPort,
+        int httpPort,
+        Uri? upstreamProxyUri,
+        string? bypassIpv4)
+    {
+        if (kind == VpsBridgeKind.Socks5Proxy && upstreamProxyUri is not null)
+        {
+            string serverHost = !string.IsNullOrWhiteSpace(bypassIpv4)
+                ? bypassIpv4.Trim()
+                : upstreamProxyUri.IdnHost;
+            int serverPort = upstreamProxyUri.Port > 0 ? upstreamProxyUri.Port : 1080;
+
+            JsonObject socksObj = new()
+            {
+                ["type"] = "socks",
+                ["server"] = serverHost,
+                ["server_port"] = serverPort,
+                ["version"] = "5"
+            };
+
+            if (!string.IsNullOrWhiteSpace(upstreamProxyUri.UserInfo))
+            {
+                string[] creds = upstreamProxyUri.UserInfo.Split(':', 2);
+                string username = Uri.UnescapeDataString(creds[0]);
+                string password = creds.Length > 1 ? Uri.UnescapeDataString(creds[1]) : string.Empty;
+                if (!string.IsNullOrEmpty(username))
+                {
+                    socksObj["username"] = username;
+                }
+                if (!string.IsNullOrEmpty(password))
+                {
+                    socksObj["password"] = password;
+                }
+            }
+
+            return socksObj;
+        }
+
+        if (socksPort > 0)
+        {
+            return new JsonObject
+            {
+                ["type"] = "socks",
+                ["server"] = "127.0.0.1",
+                ["server_port"] = socksPort,
+                ["version"] = "5"
+            };
+        }
+
+        if (httpPort > 0)
+        {
+            return new JsonObject
+            {
+                ["type"] = "http",
+                ["server"] = "127.0.0.1",
+                ["server_port"] = httpPort
+            };
+        }
+
+        return null;
+    }
 
     private void StartLoopbackAdapterLocked(
         Uri upstreamProxyUri,
@@ -786,6 +888,225 @@ public sealed class LocalVpsBridgeManager : IDisposable
             ActiveProfileName = profileName;
             _isRunning = true;
             _acceptLoopTask = Task.Run(() => AcceptLoopAsync(listener, upstreamProxyUri, _proxySlots, cts.Token), cts.Token);
+        }
+    }
+
+    private void StartLoopbackSocks5AdapterLocked(Uri upstreamProxyUri, int socksPort, CancellationTokenSource cts)
+    {
+        if (socksPort <= 0)
+        {
+            return;
+        }
+
+        TcpListener socksListener = new(IPAddress.Loopback, socksPort);
+        socksListener.Start();
+
+        lock (_sync)
+        {
+            _socksListener = socksListener;
+            SocksListenPort = socksPort;
+            _socksAcceptLoopTask = Task.Run(() => AcceptSocks5LoopAsync(socksListener, upstreamProxyUri, _proxySlots, cts.Token), cts.Token);
+        }
+    }
+
+    private static async Task AcceptSocks5LoopAsync(TcpListener listener, Uri upstreamProxyUri, SemaphoreSlim proxySlots, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            TcpClient client;
+            try
+            {
+                client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                continue;
+            }
+
+            if (!proxySlots.Wait(0))
+            {
+                client.Dispose();
+                continue;
+            }
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await HandleSocks5ClientAsync(client, upstreamProxyUri, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    proxySlots.Release();
+                }
+            }, CancellationToken.None);
+        }
+    }
+
+    private static async Task HandleSocks5ClientAsync(TcpClient client, Uri upstreamUri, CancellationToken ct)
+    {
+        using TcpClient ownedClient = client;
+        ConfigureRelaySocket(ownedClient);
+        using NetworkStream clientStream = ownedClient.GetStream();
+
+        try
+        {
+            using CancellationTokenSource handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            handshakeCts.CancelAfter(TimeSpan.FromSeconds(15));
+            CancellationToken hsCt = handshakeCts.Token;
+
+            byte[] greetHead = new byte[2];
+            await clientStream.ReadExactlyAsync(greetHead, hsCt).ConfigureAwait(false);
+            if (greetHead[0] != 0x05)
+            {
+                return;
+            }
+
+            int nMethods = greetHead[1];
+            if (nMethods > 0)
+            {
+                byte[] methods = new byte[nMethods];
+                await clientStream.ReadExactlyAsync(methods, hsCt).ConfigureAwait(false);
+            }
+
+            // Local loopback listener accepts NO AUTH (0x00).
+            await clientStream.WriteAsync(new byte[] { 0x05, 0x00 }, hsCt).ConfigureAwait(false);
+
+            byte[] reqHead = new byte[4];
+            await clientStream.ReadExactlyAsync(reqHead, hsCt).ConfigureAwait(false);
+            if (reqHead[0] != 0x05)
+            {
+                return;
+            }
+
+            if (reqHead[1] != 0x01) // CONNECT only
+            {
+                await clientStream.WriteAsync(new byte[] { 0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, hsCt).ConfigureAwait(false);
+                return;
+            }
+
+            string destHost;
+            switch (reqHead[3])
+            {
+                case 0x01: // IPv4
+                {
+                    byte[] addr = new byte[4];
+                    await clientStream.ReadExactlyAsync(addr, hsCt).ConfigureAwait(false);
+                    destHost = new IPAddress(addr).ToString();
+                    break;
+                }
+
+                case 0x03: // DOMAINNAME
+                {
+                    byte[] lenBuf = new byte[1];
+                    await clientStream.ReadExactlyAsync(lenBuf, hsCt).ConfigureAwait(false);
+                    int len = lenBuf[0];
+                    if (len == 0)
+                    {
+                        await clientStream.WriteAsync(new byte[] { 0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, hsCt).ConfigureAwait(false);
+                        return;
+                    }
+
+                    byte[] nameBytes = new byte[len];
+                    await clientStream.ReadExactlyAsync(nameBytes, hsCt).ConfigureAwait(false);
+                    destHost = Encoding.ASCII.GetString(nameBytes);
+                    break;
+                }
+
+                case 0x04: // IPv6
+                {
+                    byte[] addr = new byte[16];
+                    await clientStream.ReadExactlyAsync(addr, hsCt).ConfigureAwait(false);
+                    destHost = new IPAddress(addr).ToString();
+                    break;
+                }
+
+                default:
+                    await clientStream.WriteAsync(new byte[] { 0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, hsCt).ConfigureAwait(false);
+                    return;
+            }
+
+            byte[] portBytes = new byte[2];
+            await clientStream.ReadExactlyAsync(portBytes, hsCt).ConfigureAwait(false);
+            int destPort = (portBytes[0] << 8) | portBytes[1];
+            if (destPort is < 1 or > 65535)
+            {
+                await clientStream.WriteAsync(new byte[] { 0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, hsCt).ConfigureAwait(false);
+                return;
+            }
+
+            if (IsLoopbackOrUnspecifiedTarget(destHost))
+            {
+                // 0x02 = connection not allowed by ruleset (loopback SSRF guard).
+                await clientStream.WriteAsync(new byte[] { 0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, hsCt).ConfigureAwait(false);
+                return;
+            }
+
+            using TcpClient upstream = new();
+            ConfigureRelaySocket(upstream);
+            await upstream.ConnectAsync(upstreamUri.Host, upstreamUri.Port, hsCt).ConfigureAwait(false);
+            using NetworkStream upStream = upstream.GetStream();
+
+            if (upstreamUri.Scheme.StartsWith("socks", StringComparison.OrdinalIgnoreCase))
+            {
+                await ConnectUpstreamSocks5Async(upStream, upstreamUri, destHost, destPort, hsCt).ConfigureAwait(false);
+            }
+            else
+            {
+                string authorityHost = destHost.Contains(':', StringComparison.Ordinal) ? $"[{destHost}]" : destHost;
+                string connectHeaders = InjectUpstreamProxyAuthHeader(
+                    $"CONNECT {authorityHost}:{destPort} HTTP/1.1\r\nHost: {authorityHost}:{destPort}",
+                    upstreamUri);
+                await upStream.WriteAsync(Encoding.ASCII.GetBytes(connectHeaders + "\r\n\r\n"), hsCt).ConfigureAwait(false);
+
+                byte[] upBuf = new byte[4096];
+                int upFilled = 0;
+                int upHeaderEnd = -1;
+                while (upFilled < upBuf.Length)
+                {
+                    int r = await upStream.ReadAsync(upBuf.AsMemory(upFilled), hsCt).ConfigureAwait(false);
+                    if (r <= 0)
+                    {
+                        break;
+                    }
+
+                    upFilled += r;
+                    upHeaderEnd = IndexOfDoubleCrlf(upBuf, upFilled);
+                    if (upHeaderEnd >= 0)
+                    {
+                        break;
+                    }
+                }
+
+                if (upHeaderEnd < 0)
+                {
+                    await clientStream.WriteAsync(new byte[] { 0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, hsCt).ConfigureAwait(false);
+                    return;
+                }
+
+                string statusLine = Encoding.ASCII.GetString(upBuf, 0, upHeaderEnd).Split("\r\n", 2)[0];
+                if (!statusLine.Contains(" 200", StringComparison.Ordinal))
+                {
+                    await clientStream.WriteAsync(new byte[] { 0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, hsCt).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            await clientStream.WriteAsync(new byte[] { 0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0 }, hsCt).ConfigureAwait(false);
+            await RelayBidirectionalAsync(ownedClient, upstream, clientStream, upStream, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Close client gracefully on SOCKS5 handshake or upstream error.
         }
     }
 
@@ -1496,6 +1817,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
         TryDeleteDirectory(tunDir);
         if (wasActive)
         {
+            EmitDiagnostic("Error", "TUN-процесс sing-box завершился неожиданно.");
             StateChanged?.Invoke();
         }
     }
@@ -1553,6 +1875,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
         Process? tunToStop = null;
         string? tunDirToDelete = null;
         TcpListener? listenerToStop = null;
+        TcpListener? socksListenerToStop = null;
         CancellationTokenSource? ctsToCancel = null;
         string? dirToDelete = null;
         bool wasActive = false;
@@ -1572,6 +1895,8 @@ public sealed class LocalVpsBridgeManager : IDisposable
             _tunRunDir = null;
             listenerToStop = _listener;
             _listener = null;
+            socksListenerToStop = _socksListener;
+            _socksListener = null;
             ctsToCancel = _runCts;
             _runCts = null;
             dirToDelete = _tempRunDir;
@@ -1585,6 +1910,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
             ActiveProfileName = null;
             ActiveEndpointHost = null;
             ActiveKind = null;
+            _activeUpstreamProxyUri = null;
             LastBridgeExitIp = null;
             LastBridgeGeo = null;
         }
@@ -1594,10 +1920,12 @@ public sealed class LocalVpsBridgeManager : IDisposable
             return;
         }
 
+        EmitDiagnostic("Error", "Движок локального моста VPS неожиданно завершился.");
         SafeKillProcess(tunToStop);
         TryDeleteDirectory(tunDirToDelete);
         try { ctsToCancel?.Cancel(); } catch { }
         try { listenerToStop?.Stop(); } catch { }
+        try { socksListenerToStop?.Stop(); } catch { }
         try { exitedProc.Dispose(); } catch { }
         try { ctsToCancel?.Dispose(); } catch { }
         TryDeleteDirectory(dirToDelete);

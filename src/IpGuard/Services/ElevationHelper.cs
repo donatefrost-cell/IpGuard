@@ -43,7 +43,7 @@ public static class ElevationHelper
         }
     }
 
-    public static bool SetAutoStartScheduledTask(bool enabled, string exePath, out string? errorMessage)
+    public static bool SetAutoStartScheduledTask(bool enabled, string exePath, out string? errorMessage, bool startMinimized = true)
     {
         try
         {
@@ -66,6 +66,10 @@ public static class ElevationHelper
             string escapedUser = SecurityElement.Escape(userId);
             string escapedExe = SecurityElement.Escape(exePath);
             string escapedWorkDir = SecurityElement.Escape(Path.GetDirectoryName(exePath) ?? string.Empty);
+
+            string argsElement = startMinimized
+                ? "\n      <Arguments>--minimized</Arguments>"
+                : string.Empty;
 
             string xml = $"""
 <?xml version="1.0" encoding="UTF-16"?>
@@ -97,8 +101,7 @@ public static class ElevationHelper
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>{escapedExe}</Command>
-      <Arguments>--minimized</Arguments>
+      <Command>{escapedExe}</Command>{argsElement}
       <WorkingDirectory>{escapedWorkDir}</WorkingDirectory>
     </Exec>
   </Actions>

@@ -45,12 +45,25 @@ public partial class App : System.Windows.Application
 
         DispatcherUnhandledException += (_, exArgs) =>
         {
+            AppDiagnosticsLog.LogException("UI", exArgs.Exception, "Необработанное исключение UI");
             exArgs.Handled = true;
             EmergencyCleanupOnCrash();
             Shutdown(1);
         };
-        AppDomain.CurrentDomain.UnhandledException += (_, _) => EmergencyCleanupOnCrash();
-        TaskScheduler.UnobservedTaskException += (_, taskArgs) => taskArgs.SetObserved();
+        AppDomain.CurrentDomain.UnhandledException += (_, exArgs) =>
+        {
+            if (exArgs.ExceptionObject is Exception ex)
+            {
+                AppDiagnosticsLog.LogException("System", ex, "Критическое исключение домена");
+            }
+
+            EmergencyCleanupOnCrash();
+        };
+        TaskScheduler.UnobservedTaskException += (_, taskArgs) =>
+        {
+            AppDiagnosticsLog.LogException("System", taskArgs.Exception, "Неотслеженная ошибка фоновой задачи");
+            taskArgs.SetObserved();
+        };
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {
             if (!_cleanShutdownCompleted)
@@ -317,6 +330,7 @@ public partial class App : System.Windows.Application
         }
 
         GuardConfig startupCfg = _configStore!.LoadOrCreateDefault();
+        AppDiagnosticsLog.SetFileLogging(startupCfg.EnableFileLogging);
         if (startupCfg.SyncWindowsTimezoneToVpn)
         {
             startupCfg.SyncWindowsTimezoneToVpn = false;
@@ -441,6 +455,58 @@ public partial class App : System.Windows.Application
         await _daemon.StartAsync();
         UpdateTrayVisual();
         RefreshVpnGuardState();
+
+        if (!isAutomatedScreenshotRun &&
+            startupCfg.BridgeAutoConnectOnStart &&
+            startupCfg.VpsBridgeProfiles.Count > 0 &&
+            !_daemon.BridgeManager.IsRunning)
+        {
+            VpsBridgeProfile? autoProfile = startupCfg.VpsBridgeProfiles.FirstOrDefault(p =>
+                string.Equals(p.Id, startupCfg.ActiveVpsBridgeProfileId, StringComparison.Ordinal))
+                ?? startupCfg.VpsBridgeProfiles.FirstOrDefault();
+            if (autoProfile is not null)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(700).ConfigureAwait(false);
+                    if (!_cleanShutdownCompleted && _daemon is not null && !_daemon.BridgeManager.IsRunning)
+                    {
+                        (bool ok, _, _, string msg) = await _daemon.StartBridgeWithModeAsync(autoProfile).ConfigureAwait(false);
+                        AppDiagnosticsLog.Log(ok ? DiagnosticSeverity.Info : DiagnosticSeverity.Warning, "Bridge", $"Автоподключение моста: {msg}");
+                    }
+                });
+            }
+        }
+
+        if (!isAutomatedScreenshotRun && startupCfg.AutoCheckUpdates)
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(3500).ConfigureAwait(false);
+                if (_cleanShutdownCompleted || _daemon is null)
+                {
+                    return;
+                }
+
+                try
+                {
+                    GitHubUpdateChecker checker = new();
+                    UpdateCheckResult update = await checker.CheckLatestAsync().ConfigureAwait(false);
+                    if (update.Success && update.UpdateAvailable)
+                    {
+                        AppDiagnosticsLog.LogInfo("System", $"Доступно обновление IpGuard v{update.LatestVersion} (установлена v{update.CurrentVersion}).");
+                        _ = Dispatcher.BeginInvoke(() => _trayManager?.ShowBalloon(
+                            "Доступно обновление IpGuard",
+                            $"Вышла версия v{update.LatestVersion}. Обновить можно во вкладке «Доп. функции».",
+                            System.Windows.Forms.ToolTipIcon.Info));
+                    }
+                }
+                catch
+                {
+                    // Ignore startup update check error.
+                }
+            });
+        }
 
         if (!isAutomatedScreenshotRun && ElevationHelper.IsAdministrator())
         {
