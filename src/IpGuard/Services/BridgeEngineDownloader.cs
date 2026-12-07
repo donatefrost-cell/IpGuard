@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Net;
 using System.Net.Http;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -29,10 +30,22 @@ public static class BridgeEngineDownloader
         $"https://www.wintun.net/builds/wintun-{WintunVersion}.zip";
     public const string WintunExpectedSha256 = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51";
 
-    private static readonly HttpClient Client = new()
+    private static HttpClient CreateDownloadHttpClient(string? proxyUrl, TimeSpan attemptTimeout)
     {
-        Timeout = TimeSpan.FromMinutes(3)
-    };
+        bool hasProxy = !string.IsNullOrWhiteSpace(proxyUrl) && Uri.TryCreate(proxyUrl.Trim(), UriKind.Absolute, out _);
+        SocketsHttpHandler handler = new()
+        {
+            ConnectTimeout = TimeSpan.FromSeconds(8),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(1),
+            UseProxy = hasProxy,
+            Proxy = hasProxy ? new WebProxy(proxyUrl!.Trim()) : null
+        };
+
+        return new HttpClient(handler, disposeHandler: true)
+        {
+            Timeout = attemptTimeout
+        };
+    }
 
     public static string GetEnginesDirectory() =>
         ElevationHelper.IsAdministrator()
@@ -107,7 +120,9 @@ public static class BridgeEngineDownloader
     public static string GetWintunDllPath() =>
         Path.Combine(GetEnginesDirectory(), "wintun.dll");
 
-    public static async Task<(bool Ok, string? ExePath, string Message)> EnsureAwgWireproxyAsync(CancellationToken ct = default)
+    public static async Task<(bool Ok, string? ExePath, string Message)> EnsureAwgWireproxyAsync(
+        string? proxyUrl = null,
+        CancellationToken ct = default)
     {
         string existing = GetAwgWireproxyPath();
         if (File.Exists(existing))
@@ -122,10 +137,14 @@ public static class BridgeEngineDownloader
             $"awg-wireproxy_{AwgWireproxyVersion}_windows_amd64.zip",
             candidateNames: ["awg-wireproxy.exe", "wireproxy.exe"],
             targetFileName: "awg-wireproxy.exe",
-            ct).ConfigureAwait(false);
+            attemptTimeout: TimeSpan.FromSeconds(90),
+            proxyUrl: proxyUrl,
+            ct: ct).ConfigureAwait(false);
     }
 
-    public static async Task<(bool Ok, string? ExePath, string Message)> EnsureSingBoxAsync(CancellationToken ct = default)
+    public static async Task<(bool Ok, string? ExePath, string Message)> EnsureSingBoxAsync(
+        string? proxyUrl = null,
+        CancellationToken ct = default)
     {
         string existing = GetSingBoxPath();
         if (File.Exists(existing))
@@ -140,10 +159,14 @@ public static class BridgeEngineDownloader
             $"sing-box-{SingBoxVersion}-windows-amd64.zip",
             candidateNames: ["sing-box.exe"],
             targetFileName: "sing-box.exe",
-            ct).ConfigureAwait(false);
+            attemptTimeout: TimeSpan.FromSeconds(90),
+            proxyUrl: proxyUrl,
+            ct: ct).ConfigureAwait(false);
     }
 
-    public static async Task<(bool Ok, string? DllPath, string Message)> EnsureWintunAsync(CancellationToken ct = default)
+    public static async Task<(bool Ok, string? DllPath, string Message)> EnsureWintunAsync(
+        string? proxyUrl = null,
+        CancellationToken ct = default)
     {
         string existing = GetWintunDllPath();
         if (File.Exists(existing))
@@ -158,7 +181,9 @@ public static class BridgeEngineDownloader
             $"wintun-{WintunVersion}.zip",
             candidateNames: ["amd64/wintun.dll"],
             targetFileName: "wintun.dll",
-            ct).ConfigureAwait(false);
+            attemptTimeout: TimeSpan.FromSeconds(25),
+            proxyUrl: proxyUrl,
+            ct: ct).ConfigureAwait(false);
     }
 
     private static async Task<(bool Ok, string? ExePath, string Message)> DownloadAndExtractExeAsync(
@@ -168,6 +193,8 @@ public static class BridgeEngineDownloader
         string zipAssetName,
         IReadOnlyList<string> candidateNames,
         string targetFileName,
+        TimeSpan attemptTimeout,
+        string? proxyUrl,
         CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(expectedSha256) || expectedSha256.Length != 64)
@@ -182,16 +209,63 @@ public static class BridgeEngineDownloader
         string destExe = Path.Combine(enginesDir, targetFileName);
         string tempDestExe = destExe + ".tmp";
 
+        List<string?> proxyAttempts = [];
+        if (!string.IsNullOrWhiteSpace(proxyUrl) && Uri.TryCreate(proxyUrl.Trim(), UriKind.Absolute, out _))
+        {
+            proxyAttempts.Add(proxyUrl.Trim());
+        }
+
+        // Direct fallback (never using stuck system WinINET/PAC proxy).
+        proxyAttempts.Add(null);
+
         try
         {
-            using (HttpRequestMessage req = new(HttpMethod.Get, zipUrl))
+            Exception? lastDownloadErr = null;
+            string? winningProxy = null;
+            bool downloaded = false;
+
+            foreach (string? attemptProxy in proxyAttempts)
             {
-                req.Headers.UserAgent.ParseAdd("IpGuard-EngineDownloader/1.2");
-                using HttpResponseMessage resp = await Client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                resp.EnsureSuccessStatusCode();
-                await using Stream netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                await using FileStream fs = File.Create(tempZip);
-                await netStream.CopyToAsync(fs, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    using HttpClient client = CreateDownloadHttpClient(attemptProxy, attemptTimeout);
+                    using HttpRequestMessage req = new(HttpMethod.Get, zipUrl);
+                    req.Headers.UserAgent.ParseAdd("IpGuard-EngineDownloader/1.2");
+                    using HttpResponseMessage resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                    resp.EnsureSuccessStatusCode();
+                    await using Stream netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                    await using FileStream fs = File.Create(tempZip);
+                    await netStream.CopyToAsync(fs, ct).ConfigureAwait(false);
+
+                    winningProxy = attemptProxy;
+                    downloaded = true;
+                    break;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastDownloadErr = ex;
+                    try
+                    {
+                        if (File.Exists(tempZip))
+                        {
+                            File.Delete(tempZip);
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore partial zip cleanup failure.
+                    }
+                }
+            }
+
+            if (!downloaded)
+            {
+                throw lastDownloadErr ?? new HttpRequestException($"Не удалось скачать {zipAssetName}.");
             }
 
             string actualHash;
@@ -207,9 +281,10 @@ public static class BridgeEngineDownloader
 
             if (!string.IsNullOrWhiteSpace(checksumsUrl))
             {
+                using HttpClient checksumClient = CreateDownloadHttpClient(winningProxy, attemptTimeout);
                 using HttpRequestMessage cReq = new(HttpMethod.Get, checksumsUrl);
                 cReq.Headers.UserAgent.ParseAdd("IpGuard-EngineDownloader/1.2");
-                using HttpResponseMessage cResp = await Client.SendAsync(cReq, ct).ConfigureAwait(false);
+                using HttpResponseMessage cResp = await checksumClient.SendAsync(cReq, ct).ConfigureAwait(false);
                 if (!cResp.IsSuccessStatusCode)
                 {
                     return (false, null, $"Не удалось скачать checksums.txt для {targetFileName} (HTTP {(int)cResp.StatusCode}).");
@@ -258,6 +333,10 @@ public static class BridgeEngineDownloader
             }
 
             return (true, destExe, $"Ядро {targetFileName} скачано и готово.");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return (false, null, $"Загрузка {targetFileName} отменена.");
         }
         catch (Exception ex)
         {

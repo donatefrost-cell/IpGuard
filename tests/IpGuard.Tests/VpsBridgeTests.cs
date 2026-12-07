@@ -576,6 +576,55 @@ public sealed class VpsBridgeTests
         Assert.DoesNotContain("IpGuard.exe", tcpOnlyJson, StringComparison.Ordinal);
         Assert.Contains("\"action\": \"reject\"", tcpOnlyJson, StringComparison.Ordinal);
 
+        JsonElement rules = root.GetProperty("route").GetProperty("rules");
+        int dnsProtoIdx = -1;
+        int dnsPortIdx = -1;
+        int privateIdx = -1;
+        int procBypassIdx = -1;
+        int endpointBypassIdx = -1;
+        int udpRejectIdx = -1;
+        bool udpRejectHasPort = false;
+
+        for (int i = 0; i < rules.GetArrayLength(); i++)
+        {
+            JsonElement r = rules[i];
+            if (r.TryGetProperty("protocol", out JsonElement proto) && proto.GetString() == "dns")
+            {
+                dnsProtoIdx = i;
+            }
+            if (r.TryGetProperty("port", out JsonElement portEl) && portEl.ValueKind == JsonValueKind.Number && portEl.GetInt32() == 53 &&
+                r.TryGetProperty("action", out JsonElement actDns) && actDns.GetString() == "hijack-dns")
+            {
+                dnsPortIdx = i;
+            }
+            if (r.TryGetProperty("ip_is_private", out _))
+            {
+                privateIdx = i;
+            }
+            if (r.TryGetProperty("process_name", out _))
+            {
+                procBypassIdx = i;
+            }
+            if (r.TryGetProperty("ip_cidr", out _))
+            {
+                endpointBypassIdx = i;
+            }
+            if (r.TryGetProperty("network", out JsonElement netEl) && netEl.GetString() == "udp" &&
+                r.TryGetProperty("action", out JsonElement actRej) && actRej.GetString() == "reject")
+            {
+                udpRejectIdx = i;
+                udpRejectHasPort = r.TryGetProperty("port", out _);
+            }
+        }
+
+        Assert.True(dnsProtoIdx >= 0);
+        Assert.True(dnsPortIdx > dnsProtoIdx);
+        Assert.True(privateIdx > dnsPortIdx);
+        Assert.True(procBypassIdx > privateIdx);
+        Assert.True(endpointBypassIdx > procBypassIdx);
+        Assert.True(udpRejectIdx > endpointBypassIdx);
+        Assert.False(udpRejectHasPort);
+
         IReadOnlyList<string> sanitizedBypass = VpsConfigParser.SanitizeBypassProcessNames(["steam", @"C:\foo\game.exe", "STEAM.exe", "", @"..\bad\app"]);
         Assert.Equal(["steam.exe", "game.exe", "app.exe"], sanitizedBypass);
 
@@ -835,5 +884,33 @@ public sealed class VpsBridgeTests
         {
             try { Directory.Delete(tempDir, true); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task LocalVpsBridgeManager_StopAsync_StopsPromptlyWithoutDeadlock()
+    {
+        using TcpListener mockUpstream = new(IPAddress.Loopback, 0);
+        mockUpstream.Start();
+        int upstreamPort = ((IPEndPoint)mockUpstream.LocalEndpoint).Port;
+
+        using LocalVpsBridgeManager bridge = new();
+        await bridge.StartLoopbackForwarderForTestAsync(new Uri($"http://127.0.0.1:{upstreamPort}"));
+        Assert.True(bridge.IsRunning);
+
+        using CancellationTokenSource timeoutCts = new(TimeSpan.FromSeconds(3));
+        await bridge.StopAsync(timeoutCts.Token);
+        Assert.False(bridge.IsRunning);
+        Assert.Equal(0, bridge.ListenPort);
+    }
+
+    [Fact]
+    public void GuardDaemon_ResolveTargetTimezone_UsesBridgeGeoAndRespectsPinnedTimezone()
+    {
+        VpnGeoProfile bridgeGeo = new("198.51.100.77", "NL", "Netherlands", "Europe/Amsterdam", null, null);
+        GuardConfig unpinned = new();
+        Assert.Equal("Europe/Amsterdam", GuardDaemon.ResolveTargetTimezone(unpinned, bridgeGeo));
+
+        GuardConfig pinned = new() { PinnedAppTimezone = "America/New_York" };
+        Assert.Equal("America/New_York", GuardDaemon.ResolveTargetTimezone(pinned, bridgeGeo));
     }
 }

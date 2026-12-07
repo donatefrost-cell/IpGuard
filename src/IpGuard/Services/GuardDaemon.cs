@@ -308,6 +308,17 @@ public sealed class GuardDaemon : IDisposable
 
     public IpCheckResult? LastIpCheck { get; private set; }
     public VpnGeoProfile? CurrentVpnGeo { get; private set; }
+    public VpnGeoProfile? EffectiveVpnGeo
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return GetEffectiveVpnGeoLocked();
+            }
+        }
+    }
+
     public LocalVpsBridgeManager BridgeManager => _bridgeManager;
 
     public GuardConfig ConfigSnapshot
@@ -1144,11 +1155,23 @@ public sealed class GuardDaemon : IDisposable
         return geo?.IanaTimezone ?? cfg.LastVpnIanaTimezone;
     }
 
+    private VpnGeoProfile? GetEffectiveVpnGeoLocked()
+    {
+        if (_config.VpsBridgeEnabled &&
+            _bridgeManager.IsRunning &&
+            _bridgeManager.LastBridgeGeo is { } bridgeGeo)
+        {
+            return bridgeGeo;
+        }
+
+        return CurrentVpnGeo;
+    }
+
     public string? GetEffectiveTargetTimezone()
     {
         lock (_stateLock)
         {
-            return ResolveTargetTimezone(_config, CurrentVpnGeo);
+            return ResolveTargetTimezone(_config, GetEffectiveVpnGeoLocked());
         }
     }
 
@@ -1159,7 +1182,7 @@ public sealed class GuardDaemon : IDisposable
         string? expectedIcu;
         lock (_stateLock)
         {
-            expectedTz = ResolveTargetTimezone(_config, CurrentVpnGeo);
+            expectedTz = ResolveTargetTimezone(_config, GetEffectiveVpnGeoLocked());
             expectedIcu = EnsureIcuTimezoneDirIfMasked(expectedTz, _config.MaskAppGeoAndWebRtc);
             chromiumApps = _config.GuardedApps
                 .Where(a => a.Enabled && ProcessLauncher.IsChromiumOrElectronExe(a.ExeName))
@@ -2091,7 +2114,7 @@ public sealed class GuardDaemon : IDisposable
 
                 DisarmSessionLocked(liveApp, bypassPinOnce: false, isWindowRestore);
                 string actionWord = isWindowRestore ? "возврат из фона" : "запуск";
-                string? activeTz = ResolveTargetTimezone(_config, CurrentVpnGeo);
+                string? activeTz = ResolveTargetTimezone(_config, GetEffectiveVpnGeoLocked());
                 Log(ActivityLevel.Allow, $"Разрешён {actionWord} {liveApp.DisplayName} (IP {check.DetectedIp} подтверждён).");
                 StateChanged?.Invoke();
                 return AllowedResponse(liveApp, check.DetectedIp, _config.ProtectionEnabled, _config.AllowedIps, activeTz, _config.MaskAppGeoAndWebRtc, _config.ForceEnglishBrowserUi);
@@ -2761,7 +2784,7 @@ public sealed class GuardDaemon : IDisposable
             _lastTzLeakStates.Clear();
             _configStore.Save(_config);
             _ = EnsureIcuTimezoneDirIfMasked(
-                ResolveTargetTimezone(_config, CurrentVpnGeo),
+                ResolveTargetTimezone(_config, GetEffectiveVpnGeoLocked()),
                 _config.MaskAppGeoAndWebRtc);
 
             if (_config.ProtectionEnabled && _config.CloseProcessOnTrayHide)
@@ -3609,7 +3632,7 @@ public sealed class GuardDaemon : IDisposable
                 bool maskGeo;
                 lock (_stateLock)
                 {
-                    resumeTz = ResolveTargetTimezone(_config, CurrentVpnGeo);
+                    resumeTz = ResolveTargetTimezone(_config, GetEffectiveVpnGeoLocked());
                     maskGeo = _config.MaskAppGeoAndWebRtc;
                 }
                 _ = EnsureIcuTimezoneDirIfMasked(resumeTz, maskGeo);
@@ -4077,7 +4100,7 @@ public sealed class GuardDaemon : IDisposable
             }
 
             await Task.Delay(150, ct).ConfigureAwait(false);
-            _bridgeManager.Stop();
+            await _bridgeManager.StopAsync(ct).ConfigureAwait(false);
 
             lock (_stateLock)
             {
@@ -4139,6 +4162,9 @@ public sealed class GuardDaemon : IDisposable
 
                     SyncRulesLocked(includeAutostartSweep: false);
                     SyncHostsSiteBlockerLocked();
+                    _ = EnsureIcuTimezoneDirIfMasked(
+                        ResolveTargetTimezone(_config, GetEffectiveVpnGeoLocked()),
+                        _config.MaskAppGeoAndWebRtc);
                 }
 
                 if (changed)

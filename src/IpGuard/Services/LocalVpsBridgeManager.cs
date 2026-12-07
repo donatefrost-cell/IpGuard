@@ -27,6 +27,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
     private readonly object _sync = new();
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private readonly SemaphoreSlim _proxySlots = new(MaxConcurrentProxyClients, MaxConcurrentProxyClients);
+    private CancellationTokenSource? _activeOpCts;
     private bool _isRunning;
     private bool _isTunActive;
     private CancellationTokenSource? _runCts;
@@ -87,13 +88,60 @@ public sealed class LocalVpsBridgeManager : IDisposable
             return (false, null, parseErr ?? "Не удалось расшифровать или разобрать профиль моста.");
         }
 
-        await _lifecycleLock.WaitAsync(ct).ConfigureAwait(false);
+        CancellationTokenSource opCts = BeginActiveOperation(ct);
+        CancellationToken opToken = opCts.Token;
+        string? preDownloadedAwgExe = null;
+        string? preDownloadedSbExe = null;
+        try
+        {
+            // Network engine downloads run outside _lifecycleLock so StopAsync() can cancel immediately.
+            switch (parsed.Kind)
+            {
+                case VpsBridgeKind.AmneziaWg:
+                case VpsBridgeKind.WireGuard:
+                {
+                    (bool dlOk, string? awgExe, string dlMsg) = await BridgeEngineDownloader
+                        .EnsureAwgWireproxyAsync(ct: opToken)
+                        .ConfigureAwait(false);
+                    if (!dlOk || string.IsNullOrWhiteSpace(awgExe))
+                    {
+                        return (false, null, dlMsg);
+                    }
+
+                    preDownloadedAwgExe = awgExe;
+                    break;
+                }
+
+                case VpsBridgeKind.SingBoxUri:
+                {
+                    (bool dlOk, string? sbExe, string dlMsg) = await BridgeEngineDownloader
+                        .EnsureSingBoxAsync(ct: opToken)
+                        .ConfigureAwait(false);
+                    if (!dlOk || string.IsNullOrWhiteSpace(sbExe))
+                    {
+                        return (false, null, dlMsg);
+                    }
+
+                    preDownloadedSbExe = sbExe;
+                    break;
+                }
+            }
+
+            await _lifecycleLock.WaitAsync(opToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            EndActiveOperation(opCts);
+            return (false, null, "Запуск моста отменён.");
+        }
+
         string runDir;
         CancellationTokenSource cts;
         bool started = false;
         string? startErr = null;
         try
         {
+            opToken.ThrowIfCancellationRequested();
             StopCore();
             CleanupStaleRunDirectories();
 
@@ -112,21 +160,15 @@ public sealed class LocalVpsBridgeManager : IDisposable
                     case VpsBridgeKind.AmneziaWg:
                     case VpsBridgeKind.WireGuard:
                     {
-                        (bool dlOk, string? awgExe, string dlMsg) = await BridgeEngineDownloader.EnsureAwgWireproxyAsync(ct).ConfigureAwait(false);
-                        if (!dlOk || string.IsNullOrWhiteSpace(awgExe))
-                        {
-                            startErr = dlMsg;
-                            break;
-                        }
-
+                        string awgExe = preDownloadedAwgExe!;
                         string wgConfPath = Path.Combine(runDir, "wg.conf");
                         string proxyConfPath = Path.Combine(runDir, "wireproxy.conf");
-                        await File.WriteAllTextAsync(wgConfPath, parsed.ExtractedWgConf!, new UTF8Encoding(false), ct).ConfigureAwait(false);
+                        await File.WriteAllTextAsync(wgConfPath, parsed.ExtractedWgConf!, new UTF8Encoding(false), opToken).ConfigureAwait(false);
                         // Run awg-wireproxy as pure SOCKS5 (httpPort: 0); C# loopback adapter handles HTTP CONNECT/GET/POST reliably.
-                        await File.WriteAllTextAsync(proxyConfPath, VpsConfigParser.BuildAwgWireproxyConfig(wgConfPath, 0, socksPort), new UTF8Encoding(false), ct).ConfigureAwait(false);
+                        await File.WriteAllTextAsync(proxyConfPath, VpsConfigParser.BuildAwgWireproxyConfig(wgConfPath, 0, socksPort), new UTF8Encoding(false), opToken).ConfigureAwait(false);
 
                         Process proc = SpawnEngineProcess(awgExe, ["-c", proxyConfPath], runDir, out List<string> engineErrors);
-                        bool listening = await WaitForPortAsync(socksPort, proc, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
+                        bool listening = await WaitForPortAsync(socksPort, proc, TimeSpan.FromSeconds(8), opToken).ConfigureAwait(false);
                         if (!listening)
                         {
                             SafeKillProcess(proc);
@@ -145,19 +187,13 @@ public sealed class LocalVpsBridgeManager : IDisposable
 
                     case VpsBridgeKind.SingBoxUri:
                     {
-                        (bool dlOk, string? sbExe, string dlMsg) = await BridgeEngineDownloader.EnsureSingBoxAsync(ct).ConfigureAwait(false);
-                        if (!dlOk || string.IsNullOrWhiteSpace(sbExe))
-                        {
-                            startErr = dlMsg;
-                            break;
-                        }
-
+                        string sbExe = preDownloadedSbExe!;
                         string sbConfPath = Path.Combine(runDir, "sing-box.json");
                         string sbJson = VpsConfigParser.BuildSingBoxRuntimeConfigJson(parsed.SingBoxOutboundJson!, httpPort);
-                        await File.WriteAllTextAsync(sbConfPath, sbJson, new UTF8Encoding(false), ct).ConfigureAwait(false);
+                        await File.WriteAllTextAsync(sbConfPath, sbJson, new UTF8Encoding(false), opToken).ConfigureAwait(false);
 
                         Process proc = SpawnEngineProcess(sbExe, ["run", "-c", sbConfPath], runDir, out List<string> engineErrors);
-                        bool listening = await WaitForPortAsync(httpPort, proc, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
+                        bool listening = await WaitForPortAsync(httpPort, proc, TimeSpan.FromSeconds(8), opToken).ConfigureAwait(false);
                         if (!listening)
                         {
                             SafeKillProcess(proc);
@@ -213,7 +249,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
                         }
 
                         Process proc = SpawnEngineProcess(sshExe, sshArgs, runDir, out List<string> engineErrors);
-                        bool listening = await WaitForPortAsync(socksPort, proc, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
+                        bool listening = await WaitForPortAsync(socksPort, proc, TimeSpan.FromSeconds(8), opToken).ConfigureAwait(false);
                         if (!listening)
                         {
                             SafeKillProcess(proc);
@@ -230,6 +266,10 @@ public sealed class LocalVpsBridgeManager : IDisposable
                         break;
                     }
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                startErr = "Запуск моста отменён.";
             }
             catch (Exception ex)
             {
@@ -251,8 +291,13 @@ public sealed class LocalVpsBridgeManager : IDisposable
                 LastTunError = null;
             }
         }
+        catch (OperationCanceledException)
+        {
+            return (false, null, "Запуск моста отменён.");
+        }
         finally
         {
+            EndActiveOperation(opCts);
             _lifecycleLock.Release();
         }
 
@@ -369,17 +414,98 @@ public sealed class LocalVpsBridgeManager : IDisposable
         bool restartIfActive = false,
         CancellationToken ct = default)
     {
-        await _lifecycleLock.WaitAsync(ct).ConfigureAwait(false);
-        try
+        if (!enable)
         {
-            if (!enable)
+            CancelActiveOperation();
+            bool lockTaken = false;
+            try
             {
+                lockTaken = await _lifecycleLock.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
                 bool wasActive = StopTunProcessInternal();
                 StateChanged?.Invoke();
                 return (true, wasActive ? $"TUN-адаптер {ActiveTunInterfaceName} остановлен." : "TUN-адаптер уже выключен.");
             }
+            catch (OperationCanceledException)
+            {
+                _ = StopTunProcessInternal();
+                throw;
+            }
+            finally
+            {
+                if (lockTaken)
+                {
+                    _lifecycleLock.Release();
+                }
+            }
+        }
 
-            string ifaceName = stealthAdapter ? "LocalNet" : "IpGuardTun";
+        string ifaceName = stealthAdapter ? "LocalNet" : "IpGuardTun";
+        if (IsTunActive && !restartIfActive)
+        {
+            return (true, $"TUN-режим {ActiveTunInterfaceName} уже активен.");
+        }
+
+        string? bridgeProxyUrl;
+        string? endpointHost;
+        lock (_sync)
+        {
+            if (!_isRunning || (_engineProcess is not null && SafeHasExited(_engineProcess)))
+            {
+                LastTunError = "Сначала запустите локальный мост VPS.";
+                return (false, LastTunError);
+            }
+
+            bridgeProxyUrl = ListenPort > 0 ? $"http://127.0.0.1:{ListenPort}" : null;
+            endpointHost = ActiveEndpointHost;
+        }
+
+        if (!ElevationHelper.IsAdministrator())
+        {
+            LastTunError = "Для режима TUN (все приложения) запустите IpGuard от имени администратора.";
+            return (false, LastTunError);
+        }
+
+        CancellationTokenSource opCts = BeginActiveOperation(ct);
+        CancellationToken opToken = opCts.Token;
+        string? sbExe;
+        string? bypassIp;
+        try
+        {
+            // Download missing TUN engines & resolve endpoint outside _lifecycleLock so StopAsync/Stop cancels immediately.
+            (bool sbOk, string? downloadedSbExe, string sbMsg) = await BridgeEngineDownloader
+                .EnsureSingBoxAsync(proxyUrl: bridgeProxyUrl, ct: opToken)
+                .ConfigureAwait(false);
+            if (!sbOk || string.IsNullOrWhiteSpace(downloadedSbExe))
+            {
+                LastTunError = sbMsg;
+                return (false, sbMsg);
+            }
+
+            sbExe = downloadedSbExe;
+
+            (bool wtOk, string? wtDll, string wtMsg) = await BridgeEngineDownloader
+                .EnsureWintunAsync(proxyUrl: bridgeProxyUrl, ct: opToken)
+                .ConfigureAwait(false);
+            if (!wtOk || string.IsNullOrWhiteSpace(wtDll))
+            {
+                LastTunError = wtMsg;
+                return (false, wtMsg);
+            }
+
+            bypassIp = await ResolveBypassIpv4Async(endpointHost, opToken).ConfigureAwait(false);
+            await _lifecycleLock.WaitAsync(opToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            EndActiveOperation(opCts);
+            LastTunError = "Запуск режима TUN отменён.";
+            return (false, LastTunError);
+        }
+
+        try
+        {
+            opToken.ThrowIfCancellationRequested();
+
             if (IsTunActive && !restartIfActive)
             {
                 return (true, $"TUN-режим {ActiveTunInterfaceName} уже активен.");
@@ -388,7 +514,6 @@ public sealed class LocalVpsBridgeManager : IDisposable
             int httpPort;
             int socksPort;
             VpsBridgeKind? kind;
-            string? endpointHost;
             lock (_sync)
             {
                 if (!_isRunning || (_engineProcess is not null && SafeHasExited(_engineProcess)))
@@ -400,32 +525,9 @@ public sealed class LocalVpsBridgeManager : IDisposable
                 httpPort = ListenPort;
                 socksPort = SocksListenPort;
                 kind = ActiveKind;
-                endpointHost = ActiveEndpointHost;
-            }
-
-            if (!ElevationHelper.IsAdministrator())
-            {
-                LastTunError = "Для режима TUN (все приложения) запустите IpGuard от имени администратора.";
-                return (false, LastTunError);
-            }
-
-            (bool sbOk, string? sbExe, string sbMsg) = await BridgeEngineDownloader.EnsureSingBoxAsync(ct).ConfigureAwait(false);
-            if (!sbOk || string.IsNullOrWhiteSpace(sbExe))
-            {
-                LastTunError = sbMsg;
-                return (false, sbMsg);
-            }
-
-            (bool wtOk, string? wtDll, string wtMsg) = await BridgeEngineDownloader.EnsureWintunAsync(ct).ConfigureAwait(false);
-            if (!wtOk || string.IsNullOrWhiteSpace(wtDll))
-            {
-                LastTunError = wtMsg;
-                return (false, wtMsg);
             }
 
             string enginesDir = BridgeEngineDownloader.GetEnginesDirectory();
-            string? bypassIp = await ResolveBypassIpv4Async(endpointHost, ct).ConfigureAwait(false);
-
             bool upstreamTcpOnly = kind != VpsBridgeKind.SingBoxUri;
             JsonObject upstreamOutbound;
             if (socksPort > 0)
@@ -466,13 +568,13 @@ public sealed class LocalVpsBridgeManager : IDisposable
             string tunDir = Path.Combine(GetBridgeRunRoot(), "tun-" + Guid.NewGuid().ToString("N"));
             EnsureRestrictedBridgeRunDirectory(tunDir);
             string tunConfPath = Path.Combine(tunDir, "tun-sing-box.json");
-            await File.WriteAllTextAsync(tunConfPath, tunConfigJson, new UTF8Encoding(false), ct).ConfigureAwait(false);
+            await File.WriteAllTextAsync(tunConfPath, tunConfigJson, new UTF8Encoding(false), opToken).ConfigureAwait(false);
 
             Process? proc = null;
             try
             {
-                proc = SpawnEngineProcess(sbExe, ["run", "-c", tunConfPath], enginesDir, out List<string> errors);
-                bool alive = await WaitForTunInterfaceAsync(proc, ifaceName, TimeSpan.FromSeconds(4), ct).ConfigureAwait(false);
+                proc = SpawnEngineProcess(sbExe!, ["run", "-c", tunConfPath], enginesDir, out List<string> errors);
+                bool alive = await WaitForTunInterfaceAsync(proc, ifaceName, TimeSpan.FromSeconds(8), opToken).ConfigureAwait(false);
                 if (!alive || SafeHasExited(proc))
                 {
                     SafeKillProcess(proc);
@@ -484,7 +586,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
 
                 lock (_sync)
                 {
-                    if (!_isRunning)
+                    if (!_isRunning || opToken.IsCancellationRequested)
                     {
                         SafeKillProcess(proc);
                         TryDeleteDirectory(tunDir);
@@ -503,6 +605,13 @@ public sealed class LocalVpsBridgeManager : IDisposable
                 StateChanged?.Invoke();
                 return (true, $"Весь трафик устройства направлен через TUN {ifaceName} (без утечек).");
             }
+            catch (OperationCanceledException)
+            {
+                SafeKillProcess(proc);
+                TryDeleteDirectory(tunDir);
+                LastTunError = "Запуск режима TUN отменён.";
+                return (false, LastTunError);
+            }
             catch (Exception ex)
             {
                 SafeKillProcess(proc);
@@ -511,23 +620,96 @@ public sealed class LocalVpsBridgeManager : IDisposable
                 return (false, LastTunError);
             }
         }
+        catch (OperationCanceledException)
+        {
+            LastTunError = "Запуск режима TUN отменён.";
+            return (false, LastTunError);
+        }
         finally
         {
+            EndActiveOperation(opCts);
             _lifecycleLock.Release();
+        }
+    }
+
+    public async Task StopAsync(CancellationToken ct = default)
+    {
+        CancelActiveOperation();
+        bool acquired = false;
+        try
+        {
+            acquired = await _lifecycleLock.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
+            StopCore();
+        }
+        catch (OperationCanceledException)
+        {
+            StopCore();
+            throw;
+        }
+        finally
+        {
+            if (acquired)
+            {
+                _lifecycleLock.Release();
+            }
         }
     }
 
     public void Stop()
     {
-        _lifecycleLock.Wait();
+        CancelActiveOperation();
+        bool acquired = false;
         try
         {
+            acquired = _lifecycleLock.Wait(TimeSpan.FromSeconds(2));
             StopCore();
         }
         finally
         {
-            _lifecycleLock.Release();
+            if (acquired)
+            {
+                _lifecycleLock.Release();
+            }
         }
+    }
+
+    private CancellationTokenSource BeginActiveOperation(CancellationToken callerCt)
+    {
+        CancellationTokenSource opCts = CancellationTokenSource.CreateLinkedTokenSource(callerCt);
+        CancellationTokenSource? prev;
+        lock (_sync)
+        {
+            prev = _activeOpCts;
+            _activeOpCts = opCts;
+        }
+
+        try { prev?.Cancel(); } catch { }
+        return opCts;
+    }
+
+    private void EndActiveOperation(CancellationTokenSource opCts)
+    {
+        lock (_sync)
+        {
+            if (ReferenceEquals(_activeOpCts, opCts))
+            {
+                _activeOpCts = null;
+            }
+        }
+
+        try { opCts.Dispose(); } catch { }
+    }
+
+    private void CancelActiveOperation()
+    {
+        CancellationTokenSource? op;
+        lock (_sync)
+        {
+            op = _activeOpCts;
+            _activeOpCts = null;
+        }
+
+        try { op?.Cancel(); } catch { }
     }
 
     private void StopCore()
@@ -1273,7 +1455,7 @@ public sealed class LocalVpsBridgeManager : IDisposable
             await Task.Delay(120, ct).ConfigureAwait(false);
         }
 
-        return !SafeHasExited(proc);
+        return false;
     }
 
     private void AttachExitWatcher(Process proc)

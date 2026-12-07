@@ -346,6 +346,7 @@ public static class VpsConfigParser
         {
             new JsonObject { ["action"] = "sniff" },
             new JsonObject { ["protocol"] = "dns", ["action"] = "hijack-dns" },
+            new JsonObject { ["port"] = 53, ["action"] = "hijack-dns" },
             new JsonObject { ["ip_is_private"] = true, ["outbound"] = "direct" },
             new JsonObject
             {
@@ -367,11 +368,11 @@ public static class VpsConfigParser
 
         if (upstreamTcpOnly)
         {
-            // Force QUIC/HTTP3 browsers & apps to fall back immediately to HTTPS/TCP over TCP-only SOCKS5/HTTP.
+            // Force QUIC/HTTP3 and other non-local UDP to fail immediately so Chromium/Electron/Telegram
+            // fall back cleanly to HTTPS/TCP over TCP-only SOCKS5/HTTP upstreams instead of stalling.
             routeRules.Add(new JsonObject
             {
                 ["network"] = "udp",
-                ["port"] = 443,
                 ["action"] = "reject"
             });
         }

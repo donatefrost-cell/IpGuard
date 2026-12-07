@@ -1635,7 +1635,7 @@ public partial class MainWindow : Window
 
     private void RefreshGeoAndLeakAudit(GuardConfig cfg, bool isAdmin)
     {
-        VpnGeoProfile? geo = _daemon.CurrentVpnGeo;
+        VpnGeoProfile? geo = _daemon.EffectiveVpnGeo;
         string? cc = geo?.CountryCode ?? cfg.LastVpnCountryCode;
         string? tz = _daemon.GetEffectiveTargetTimezone();
 
@@ -3178,27 +3178,39 @@ public partial class MainWindow : Window
             return;
         }
 
-        GuardConfig cfg = _daemon.ConfigSnapshot;
-        cfg.VpsBridgeEnabled = enable;
-        await _daemon.ApplyConfigAsync(cfg);
-
-        if (!enable)
+        VpsBridgeEnabledCheck.IsEnabled = false;
+        try
         {
-            await _daemon.StopBridgeSafelyAsync();
-            HideVpsBridgeBanner();
-        }
-        else
-        {
-            VpsBridgeProfile? active = cfg.VpsBridgeProfiles.FirstOrDefault(p => p.Id == cfg.ActiveVpsBridgeProfileId)
-                ?? cfg.VpsBridgeProfiles.FirstOrDefault();
-            if (active is not null && !_daemon.BridgeManager.IsRunning)
+            GuardConfig cfg = _daemon.ConfigSnapshot;
+            cfg.VpsBridgeEnabled = enable;
+            if (!enable)
             {
-                (bool ok, _, _, string msg) = await _daemon.StartBridgeWithModeAsync(active);
-                ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok);
+                cfg.BridgeWholeDeviceMode = false;
+            }
+
+            await _daemon.ApplyConfigAsync(cfg);
+
+            if (!enable)
+            {
+                await _daemon.StopBridgeSafelyAsync();
+                HideVpsBridgeBanner();
+            }
+            else
+            {
+                VpsBridgeProfile? active = cfg.VpsBridgeProfiles.FirstOrDefault(p => p.Id == cfg.ActiveVpsBridgeProfileId)
+                    ?? cfg.VpsBridgeProfiles.FirstOrDefault();
+                if (active is not null && !_daemon.BridgeManager.IsRunning)
+                {
+                    (bool ok, _, _, string msg) = await _daemon.StartBridgeWithModeAsync(active);
+                    ShowVpsBridgeBanner(msg, isError: !ok, isSuccess: ok);
+                }
             }
         }
-
-        RefreshAll();
+        finally
+        {
+            VpsBridgeEnabledCheck.IsEnabled = true;
+            RefreshAll();
+        }
     }
 
     private async void AddVpsBridgeProfile_Click(object sender, RoutedEventArgs e)
@@ -3392,9 +3404,10 @@ public partial class MainWindow : Window
         ShowVpsBridgeBanner("Скачивание awg-wireproxy, sing-box и wintun.dll (с проверкой SHA-256)...");
         try
         {
-            (bool awgOk, _, string awgMsg) = await BridgeEngineDownloader.EnsureAwgWireproxyAsync();
-            (bool singOk, _, string singMsg) = await BridgeEngineDownloader.EnsureSingBoxAsync();
-            (bool wtOk, _, string wtMsg) = await BridgeEngineDownloader.EnsureWintunAsync();
+            string? proxyUrl = _daemon.BridgeManager.LocalHttpProxyUrl;
+            (bool awgOk, _, string awgMsg) = await BridgeEngineDownloader.EnsureAwgWireproxyAsync(proxyUrl);
+            (bool singOk, _, string singMsg) = await BridgeEngineDownloader.EnsureSingBoxAsync(proxyUrl);
+            (bool wtOk, _, string wtMsg) = await BridgeEngineDownloader.EnsureWintunAsync(proxyUrl);
             string summary = $"Ядра ({BridgeEngineDownloader.GetEnginesDirectory()}): awg-wireproxy {(awgOk ? "OK" : awgMsg)} | sing-box {(singOk ? "OK" : singMsg)} | wintun {(wtOk ? "OK" : wtMsg)}";
             ShowVpsBridgeBanner(summary, isError: !(awgOk && singOk && wtOk), isSuccess: awgOk && singOk && wtOk);
         }
